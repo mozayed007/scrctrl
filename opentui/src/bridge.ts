@@ -165,3 +165,7 @@ export async function startMirror(profileOrSerial: string): Promise<LaunchResult
 export async function quickLaunch(): Promise<LaunchResult> {
   return runAgentJson<LaunchResult>(["quick-launch"]);
 }
+
+export async function launchLinuxLab(profileOrSerial: string): Promise<LaunchResult> {
+  return runAgentJson<LaunchResult>(["linux-lab", profileOrSerial]);
+}

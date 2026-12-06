@@ -368,6 +368,36 @@ RECIPES: tuple[ScrcpyRecipe, ...] = (
         ("--otg",),
         "Use for USB control recovery when ADB mirroring is not available.",
     ),
+    ScrcpyRecipe(
+        "linux-lab",
+        "Linux Lab / AVF Terminal desktop",
+        "Launch Android's Linux Lab (com.android.virtualization.terminal) in a resizable virtual display with UHID keyboard/mouse.",
+        (
+            "--new-display=1920x1080/160",
+            "--flex-display",
+            "--keyboard=uhid",
+            "--mouse=uhid",
+            "--shortcut-mod=rctrl",
+            "--keep-active",
+            "--start-app=com.android.virtualization.terminal",
+        ),
+        "Use for HONOR MagicPad / Android 15+ Linux Lab so Ctrl+C, Alt, Tab, Esc, and mouse pass natively into Linux.",
+    ),
+    ScrcpyRecipe(
+        "termux-x11",
+        "Termux:X11 desktop",
+        "Launch Termux:X11 in a resizable virtual display with UHID keyboard and mouse.",
+        (
+            "--new-display=1920x1080/160",
+            "--flex-display",
+            "--keyboard=uhid",
+            "--mouse=uhid",
+            "--shortcut-mod=rctrl",
+            "--keep-active",
+            "--start-app=com.termux.x11",
+        ),
+        "Use for full Linux desktop sessions running under Termux + Termux:X11.",
+    ),
 )
 
 

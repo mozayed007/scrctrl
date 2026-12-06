@@ -166,6 +166,13 @@ class CliManagerTests(unittest.TestCase):
         self.assertTrue(is_wireless_serial("adb-12345._adb._tcp"))
         self.assertFalse(is_wireless_serial("ALSFBB5C22000074"))
 
+    def test_serial_matches_profile_matches_usb_and_mdns_tls_serials(self) -> None:
+        from scrcpy_manager import serial_matches_profile
+
+        self.assertTrue(serial_matches_profile("ALSFBB5C22000074", "ALSFBB5C22000074"))
+        self.assertTrue(serial_matches_profile("adb-ALSFBB5C22000074-EgfqGh._adb-tls-connect._tcp", "ALSFBB5C22000074"))
+        self.assertFalse(serial_matches_profile("adb-OTHER123-EgfqGh._adb-tls-connect._tcp", "ALSFBB5C22000074"))
+
 
 if __name__ == "__main__":
     unittest.main()

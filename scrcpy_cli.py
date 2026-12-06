@@ -27,6 +27,7 @@ from scrcpy_manager import (
     CAMERA_FACINGS,
     GAMEPAD_MODES,
     KEYBOARD_MODES,
+    LINUX_LAB_PACKAGE,
     MOUSE_MODES,
     ORIENTATIONS,
     QUALITY_PRESETS,
@@ -445,6 +446,15 @@ def build_parser() -> argparse.ArgumentParser:
     launch_app.add_argument("--confirm", action="store_true", help="Confirm launching a risky package")
     add_json_flag(launch_app)
 
+    launch_linux_lab = agent_subparsers.add_parser(
+        "linux-lab", help="Launch Linux Lab in a resizable UHID virtual display"
+    )
+    launch_linux_lab.add_argument("profile_or_serial")
+    launch_linux_lab.add_argument("--package", default=LINUX_LAB_PACKAGE)
+    launch_linux_lab.add_argument("--display", default="1920x1080/160")
+    launch_linux_lab.add_argument("--foreground", action="store_true", help="Wait for scrcpy instead of detaching")
+    add_json_flag(launch_linux_lab)
+
     start_mirror = agent_subparsers.add_parser("start-mirror", help="Start mirroring a profile or serial")
     start_mirror.add_argument("profile_or_serial")
     start_mirror.add_argument("--foreground", action="store_true", help="Wait for scrcpy instead of detaching")
@@ -663,6 +673,15 @@ def run_agent_command(
                 flex_display=args.flex_display,
                 detach=not args.foreground,
                 confirm=args.confirm,
+            )
+        )
+    if agent_command == "linux-lab":
+        return _print_agent_json(
+            service.launch_linux_lab(
+                args.profile_or_serial,
+                package=args.package,
+                display_spec=args.display,
+                detach=not args.foreground,
             )
         )
     if agent_command == "start-mirror":

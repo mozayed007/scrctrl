@@ -678,6 +678,21 @@ class HardeningRegressionTests(unittest.TestCase):
                 self.assertIn("result", init_resp)  # type: ignore[operator]
                 self.assertTrue(tools_resp["result"]["tools"])  # type: ignore[index]
 
+    def test_launch_linux_lab_builds_uhid_flex_display_command(self) -> None:
+        manager = FakeManager()
+        service = AgentService(manager)
+
+        result = service.launch_linux_lab("USB123")
+
+        self.assertEqual(result["package"], "com.android.virtualization.terminal")
+        self.assertEqual(result["serial"], "USB123")
+        self.assertIn("--keyboard=uhid", result["args"])
+        self.assertIn("--mouse=uhid", result["args"])
+        self.assertIn("--flex-display", result["args"])
+        self.assertIn("--shortcut-mod=rctrl", result["args"])
+        self.assertIn("--start-app=com.android.virtualization.terminal", result["args"])
+        self.assertEqual(manager.scrcpy_calls[-1][1], True)
+
 
 if __name__ == "__main__":
     unittest.main()

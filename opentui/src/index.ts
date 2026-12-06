@@ -16,6 +16,7 @@ import {
   getProfiles,
   getScrcpyVersion,
   getShortcuts,
+  launchLinuxLab,
   launchProfile,
   quickLaunch,
   startMirror,
@@ -216,7 +217,8 @@ async function main(): Promise<void> {
 
   const keysText = new TextRenderable(renderer, {
     id: "keys",
-    content: "[Tab] Switch Pane  [Enter] Launch  [R] Refresh  [F] Discover WiFi  [L] Quick Launch  [D] Doctor  [H] Help  [Q] Quit",
+    content:
+      "[Tab] Pane  [Enter] Launch  [T] Linux Lab  [R] Refresh  [F] Discover WiFi  [L] Quick  [D] Doctor  [H] Help  [Q] Quit",
     fg: COLORS.muted,
   });
 
@@ -482,6 +484,28 @@ async function main(): Promise<void> {
         })
         .catch((err) => {
           setStatus(`Doctor error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+        });
+      return;
+    }
+    if (key.name === "t") {
+      const target =
+        activePane === "devices"
+          ? ((devicesSelect.getSelectedOption()?.value as ConnectedDevice | null)?.serial ?? null)
+          : ((profilesSelect.getSelectedOption()?.value as DeviceProfile | null)?.name ?? null);
+      if (!target) {
+        setStatus("Select a device or profile first to launch Linux Lab.", COLORS.warn);
+        return;
+      }
+      setStatus(`Launching Linux Lab on ${target}...`, COLORS.warn);
+      void launchLinuxLab(target)
+        .then((res) => {
+          setStatus(
+            res.pid ? `Linux Lab started on ${target} (pid ${res.pid}).` : `Linux Lab: ${res.status}.`,
+            COLORS.ok,
+          );
+        })
+        .catch((err) => {
+          setStatus(`Linux Lab error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
         });
       return;
     }

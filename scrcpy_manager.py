@@ -43,6 +43,7 @@ USERPREFS_INI = CONFIG_DIR / "userprefs.ini"
 
 # Constants
 DEFAULT_ADB_PORT = 5555
+LINUX_LAB_PACKAGE = "com.android.virtualization.terminal"
 DEFAULT_QUALITY = "balanced"
 DEFAULT_MODE = "mirror"
 NETWORK_INTERFACES = ["wlan0", "wlan1", "eth0", "eth1"]
@@ -371,6 +372,17 @@ def is_wireless_serial(serial: str) -> bool:
     return ":" in serial or "._adb-tls-" in serial or "._adb._tcp" in serial
 
 
+def serial_matches_profile(connected_serial: str, profile_serial: str) -> bool:
+    """Return True if a connected ADB serial matches a saved profile's USB serial.
+
+    Matches both direct USB serials (e.g. `ALSFBB5C22000074`) and Android 11+
+    mDNS auto-connected serials (`adb-ALSFBB5C22000074-<hash>._adb-tls-connect._tcp`).
+    """
+    if not connected_serial or not profile_serial:
+        return False
+    return connected_serial == profile_serial or connected_serial.startswith(f"adb-{profile_serial}-")
+
+
 def is_profile_bool_yes(value: str) -> bool:
     """Check if a profile boolean string represents 'yes'.
 
@@ -668,24 +680,23 @@ class ScrcpyManager:
         """Proactively reconnect saved wireless profiles that are offline.
 
         Scans all saved profiles with IP addresses and attempts adb connect
-        for any whose serial is not currently visible. Returns a list of
-        successfully reconnected profile names.
+        for any whose serial (including mDNS TLS serials) or IP is not currently visible.
         """
-        connected_serials = {device.serial for device in self.list_devices()}
+        connected_devices = self.list_devices()
         reconnected: list[str] = []
         for profile in self.list_profiles():
             ip = profile.get("ip", "").strip()
             serial = profile.get("serial", "").strip()
             if not ip:
                 continue
-            # Already connected via this serial or IP?
-            if serial and serial in connected_serials:
+            target_ip = ip.split(":")[0]
+            if any(
+                serial_matches_profile(d.serial, serial) or d.serial.split(":")[0] == target_ip
+                for d in connected_devices
+            ):
                 continue
-            if any(d.serial == ip for d in self.list_devices()):
-                continue
-            # Try mDNS discovery first, then fallback to saved IP
-            discovered_port = self.discover_device_port(ip)
-            target = discovered_port or f"{ip}:{DEFAULT_ADB_PORT}"
+            discovered_port = self.discover_device_port(ip, retries=1)
+            target = discovered_port or (ip if ":" in ip else f"{ip}:{DEFAULT_ADB_PORT}")
             success, message, connected_serial = self.connect_wireless(target)
             if success and connected_serial:
                 logger.info(f"Auto-connected profile '{profile['name']}' via {target}")
@@ -829,17 +840,11 @@ class ScrcpyManager:
         return (completed.stdout or "").strip()
 
     def profile_name_for_serial(self, serial: str) -> str | None:
-        """Find profile name by device serial number.
-
-        Args:
-            serial: Device serial number to search for
-
-        Returns:
-            Profile name if found, None otherwise
-        """
+        """Find profile name by device serial number (exact USB or mDNS TLS serial)."""
         profiles = self.get_device_profiles()
         for section in profiles.sections():
-            if profiles.get(section, "serial", fallback="").strip() == serial:
+            saved_serial = profiles.get(section, "serial", fallback="").strip()
+            if serial_matches_profile(serial, saved_serial):
                 return section
         return None
 
@@ -880,6 +885,8 @@ class ScrcpyManager:
             model = self.adb_shell(serial, ["getprop", "ro.product.model"])
             android = self.adb_shell(serial, ["getprop", "ro.build.version.release"])
             profile_name = self.profile_name_for_serial(serial)
+            if not profile_name and ":" in serial:
+                profile_name = self.profile_name_for_ip(serial.split(":")[0])
             nickname = ""
             if profile_name:
                 profiles = self.get_device_profiles()
@@ -1150,6 +1157,53 @@ class ScrcpyManager:
         logger.warning(f"Connected to {ipport} but device not found in list")
         return True, f"Connected to {ipport}", ipport
 
+    def resolve_profile_connection(self, profile: dict[str, str]) -> tuple[str, str]:
+        """Resolve a saved profile to an active ADB serial and connection type.
+
+        Prefers already-connected USB or Android 11+ mDNS TLS devices (zero
+        re-pairing), then falls back to mDNS port discovery + wireless connect.
+        """
+        ip = profile.get("ip", "").strip()
+        serial = profile.get("serial", "").strip()
+        target_ip = ip.split(":")[0] if ip else ""
+
+        def find_connected() -> tuple[str, str] | None:
+            connected_devices = self.list_devices()
+            if serial:
+                for dev in connected_devices:
+                    if serial_matches_profile(dev.serial, serial):
+                        return dev.serial, dev.kind.lower()
+            if target_ip:
+                for dev in connected_devices:
+                    if dev.serial.split(":")[0] == target_ip:
+                        return dev.serial, "wireless"
+            return None
+
+        found = find_connected()
+        if found:
+            return found
+
+        if ip:
+            discovered_port = self.discover_device_port(ip)
+            # Re-check connected devices: ADB often auto-connects paired mDNS devices during warmup
+            found = find_connected()
+            if found:
+                return found
+            target = discovered_port or (ip if ":" in ip else f"{ip}:{DEFAULT_ADB_PORT}")
+            success, message, connected_serial = self.connect_wireless(target)
+            if success and connected_serial:
+                return connected_serial, "wireless"
+            raise RuntimeError(
+                f"Failed to connect to {ip}: {message}\n"
+                "The device may have rebooted or changed IP. "
+                "Check Wireless Debugging on the device or the saved IP in profiles."
+            )
+
+        if serial:
+            return serial, ("wireless" if is_wireless_serial(serial) else "usb")
+
+        raise RuntimeError(f"Profile '{profile.get('name', '')}' has no usable serial or IP")
+
     def launch_profile(
         self,
         profile_name: str,
@@ -1161,57 +1215,17 @@ class ScrcpyManager:
         quality_override: str | None = None,
         detach: bool = False,
     ) -> int | subprocess.Popen:
-        """Launch scrcpy for a saved profile.
-
-        Args:
-            profile_name: Name of the profile to launch
-            connection: Optional connection string to override profile
-            connection_type: Optional connection type to override profile
-            extra: Additional scrcpy arguments
-            mode_override: Optional mode override
-            detach: If True, launch in background without blocking
-
-        Returns:
-            Scrcpy process exit code (blocking) or Popen handle (detached)
-
-        Raises:
-            ValueError: If profile does not exist
-            RuntimeError: If device cannot be reached
-        """
+        """Launch scrcpy for a saved profile."""
         profile = self.get_profile(profile_name)
 
         resolved_connection = connection
         resolved_type = connection_type
 
         if not resolved_connection:
-            ip = profile.get("ip", "")
-            serial = profile.get("serial", "")
-            if ip:
-                resolved_type = resolved_type or "wireless"
-                # Try to discover the actual port via mDNS for Android 11+ devices
-                discovered_port = self.discover_device_port(ip)
-                if discovered_port:
-                    success, message, resolved_connection = self.connect_wireless(discovered_port)
-                else:
-                    # Fall back to default port for legacy devices
-                    success, message, resolved_connection = self.connect_wireless(f"{ip}:{DEFAULT_ADB_PORT}")
+            resolved_connection, inferred_type = self.resolve_profile_connection(profile)
+            resolved_type = resolved_type or inferred_type
 
-                if not success:
-                    raise RuntimeError(
-                        f"Failed to connect to {ip}: {message}\n"
-                        "The device may have rebooted or changed IP. "
-                        "Run wireless setup again or check the IP in profiles."
-                    )
-            if not resolved_connection and serial:
-                connected_serials = {device.serial for device in self.list_devices()}
-                if serial in connected_serials:
-                    resolved_type = resolved_type or "USB"
-                    resolved_connection = serial
-
-        if not resolved_connection:
-            raise RuntimeError(f"Profile '{profile_name}' is not currently reachable. Connect USB or re-run setup.")
-
-        resolved_type = resolved_type or ("WIRELESS" if ":" in resolved_connection else "USB")
+        resolved_type = resolved_type or ("wireless" if is_wireless_serial(resolved_connection) else "USB")
         self.set_last_used(profile_name, resolved_type.lower(), resolved_connection)
         args = self.build_scrcpy_args(
             profile=profile,
@@ -1397,23 +1411,23 @@ class ScrcpyManager:
         logger.error(f"Failed to pair with {ipport}: {error_msg}")
         return False, error_msg
 
-    def discover_device_port(self, ip: str) -> str | None:
+    def discover_device_port(self, ip: str, *, retries: int = 3, retry_delay: float = 0.8) -> str | None:
         """Discover a device's connection port via mDNS by IP address.
 
-        Args:
-            ip: Device IP address
-
-        Returns:
-            IP:port string if found, None otherwise
+        Retries briefly so cold-started ADB daemons have time to receive mDNS broadcasts.
         """
         target_ip = ip.split(":")[0]
-        devices = self.mdns_discover()
-        for device in devices:
-            if device.service_type in ("_adb-tls-connect._tcp", "_adb._tcp"):
-                device_ip = device.ipport.split(":")[0]
-                if device_ip == target_ip:
-                    logger.debug(f"Found device {target_ip} at {device.ipport} via mDNS")
-                    return device.ipport
+        attempts = max(1, retries)
+        for attempt in range(attempts):
+            devices = self.mdns_discover()
+            for device in devices:
+                if device.service_type in ("_adb-tls-connect._tcp", "_adb._tcp"):
+                    device_ip = device.ipport.split(":")[0]
+                    if device_ip == target_ip:
+                        logger.debug(f"Found device {target_ip} at {device.ipport} via mDNS")
+                        return device.ipport
+            if attempt + 1 < attempts and retry_delay > 0:
+                time.sleep(retry_delay)
         return None
 
     def select_usb_device(self) -> Device:

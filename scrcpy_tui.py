@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, TypeVar
 
-from scrcpy_manager import Device, ScrcpyManager, sanitize_profile_name
+from scrcpy_manager import LINUX_LAB_PACKAGE, Device, ScrcpyManager, sanitize_profile_name
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,7 @@ try:
             Binding("a", "profiles", "Profiles"),
             Binding("l", "quick_launch", "Quick Launch"),
             Binding("o", "launch_options", "Launch Options"),
+            Binding("t", "linux_lab", "Linux Lab"),
             Binding("u", "update", "Update"),
             Binding("x", "shutdown", "Shutdown"),
             Binding("h", "help", "Help"),
@@ -132,6 +133,7 @@ try:
                     yield Button("[S] Setup Wireless", id="act-setup", classes="action-btn")
                     yield Button("[C] Camera Mode", id="act-camera", classes="action-btn")
                     yield Button("[P] Quick App", id="act-quickapp", classes="action-btn")
+                    yield Button("[T] Linux Lab", id="act-linux-lab", classes="action-btn")
                     yield Button("[A] Profiles", id="act-profiles", classes="action-btn")
                     yield Button("[H] Help", id="act-help", classes="action-btn")
                     yield Button("[U] Update scrcpy", id="act-update", classes="action-btn")
@@ -357,6 +359,8 @@ try:
                 self._run_bg(self.action_camera())
             elif button_id == "act-quickapp":
                 self._run_bg(self.action_quickapp())
+            elif button_id == "act-linux-lab":
+                self._run_bg(self.action_linux_lab())
             elif button_id == "act-profiles":
                 self.action_profiles()
             elif button_id == "act-quick":
@@ -576,6 +580,25 @@ try:
 
         async def action_quickapp(self) -> None:
             await self._select_device_then("Quick App", self._open_quickapp_setup)
+
+        async def action_linux_lab(self) -> None:
+            await self._select_device_then("Linux Lab", self._launch_linux_lab)
+
+        def _launch_linux_lab(self, device: Device) -> None:
+            args = [
+                "-s",
+                device.serial,
+                "--new-display=1920x1080/160",
+                "--flex-display",
+                "--keyboard=uhid",
+                "--mouse=uhid",
+                "--shortcut-mod=rctrl",
+                "--keep-active",
+                f"--start-app={LINUX_LAB_PACKAGE}",
+                "--window-title",
+                f"scrcpy - {device.display_name} (Linux Lab)",
+            ]
+            self._run_scrcpy(args)
 
         def _open_quickapp_setup(self, device: Device) -> None:
             self.app.push_screen(

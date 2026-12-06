@@ -37,10 +37,12 @@ from scrcpy_manager import (
     DEFAULT_ADB_PORT,
     DEFAULT_MODE,
     DEFAULT_QUALITY,
+    LINUX_LAB_PACKAGE,
     SCRCPY_EXE,
     Device,
     ScrcpyManager,
     is_valid_ipv4,
+    is_valid_new_display,
     is_valid_package_name,
     is_valid_port,
     is_wireless_serial,
@@ -449,6 +451,7 @@ class AgentService:
                 "launch_profile",
                 "quick_launch",
                 "launch_app",
+                "launch_linux_lab",
                 "start_mirror",
                 "android_session_start",
                 "android_screenshot",
@@ -695,6 +698,40 @@ class AgentService:
         result = self.manager.scrcpy(args, detach=detach)
         return _jsonable_process_result(result)
 
+    def launch_linux_lab(
+        self,
+        profile_or_serial: str,
+        *,
+        package: str = LINUX_LAB_PACKAGE,
+        display_spec: str = "1920x1080/160",
+        detach: bool = True,
+    ) -> dict[str, Any]:
+        """Launch Linux Lab (or Termux:X11) in a resizable virtual display with UHID keyboard/mouse."""
+        if not is_valid_package_name(package):
+            raise ValueError(f"Invalid package name: {package}")
+        if display_spec and not is_valid_new_display(display_spec):
+            raise ValueError(f"Invalid display spec: {display_spec}")
+        serial = self._resolve_serial(profile_or_serial)
+        args = [
+            "-s",
+            serial,
+            f"--new-display={display_spec}" if display_spec else "--new-display",
+            "--flex-display",
+            "--keyboard=uhid",
+            "--mouse=uhid",
+            "--shortcut-mod=rctrl",
+            "--keep-active",
+            f"--start-app={package}",
+            "--window-title",
+            f"scrcpy - {profile_or_serial} (Linux Lab)",
+        ]
+        result = self.manager.scrcpy(args, detach=detach)
+        payload = _jsonable_process_result(result)
+        payload["serial"] = serial
+        payload["package"] = package
+        payload["args"] = args
+        return payload
+
     def start_mirror(self, profile_or_serial: str, *, detach: bool = True) -> dict[str, Any]:
         try:
             self.manager.get_profile(profile_or_serial)
@@ -817,25 +854,8 @@ class AgentService:
             profile = self.manager.get_profile(profile_or_serial)
         except ValueError:
             return profile_or_serial
-        serial = profile.get("serial", "")
-        if serial:
-            connected = {device.serial for device in self.manager.list_devices()}
-            if serial in connected:
-                return serial
-        ip = profile.get("ip", "")
-        if ip:
-            discovered = self.manager.discover_device_port(ip)
-            target = discovered or (ip if ":" in ip else f"{ip}:{DEFAULT_ADB_PORT}")
-            (success, message, connected_serial), _output = self._call_quietly(
-                self.manager.connect_wireless,
-                target,
-            )
-            if success and connected_serial:
-                return str(connected_serial)
-            raise RuntimeError(f"Failed to connect to {ip}: {message}")
-        if serial:
-            return serial
-        raise RuntimeError(f"Profile '{profile_or_serial}' has no usable serial or IP")
+        (resolved, _kind), _output = self._call_quietly(self.manager.resolve_profile_connection, profile)
+        return str(resolved)
 
     def _control(self, session_id: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
         session = self._session(session_id)

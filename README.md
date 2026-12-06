@@ -464,6 +464,7 @@ Already paired devices:
 | `S` | Setup wireless |
 | `C` | Camera mode |
 | `P` | Quick App Launcher |
+| `T` | Launch Linux Lab (`com.android.virtualization.terminal`) in UHID virtual display |
 | `O` | Launch selected profile with one-off options |
 | `H` | scrcpy keyboard shortcuts help |
 | `R` | Refresh |

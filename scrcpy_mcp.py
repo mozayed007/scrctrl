@@ -118,6 +118,18 @@ TOOLS: dict[str, dict[str, Any]] = {
             ["serial", "package"],
         ),
     },
+    "launch_linux_lab": {
+        "description": "Launch Linux Lab (com.android.virtualization.terminal) in a resizable virtual display with UHID keyboard and mouse.",
+        "inputSchema": _schema(
+            {
+                "profile_or_serial": {"type": "string"},
+                "package": {"type": "string"},
+                "display_spec": {"type": "string"},
+                "detach": {"type": "boolean"},
+            },
+            ["profile_or_serial"],
+        ),
+    },
     "start_mirror": {
         "description": "Start mirroring a profile or connected serial.",
         "inputSchema": _schema(
@@ -271,6 +283,7 @@ class ScrcpyMcpServer:
             "launch_profile": self.service.launch_profile,
             "quick_launch": self.service.quick_launch,
             "launch_app": self.service.launch_app,
+            "launch_linux_lab": self.service.launch_linux_lab,
             "start_mirror": self.service.start_mirror,
             "android_session_start": self.service.android_session_start,
             "android_screenshot": self.service.android_screenshot,
