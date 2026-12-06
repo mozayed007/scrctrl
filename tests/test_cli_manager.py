@@ -158,6 +158,14 @@ class CliManagerTests(unittest.TestCase):
         manager = MdnsManager()
         self.assertEqual(manager.discover_device_port("192.168.1.31:5555"), "192.168.1.31:41234")
 
+    def test_is_wireless_serial_detects_tcp_and_mdns_tls_serials(self) -> None:
+        from scrcpy_manager import is_wireless_serial
+
+        self.assertTrue(is_wireless_serial("192.168.1.6:46555"))
+        self.assertTrue(is_wireless_serial("adb-ALSFBB5C22000074-EgfqGh._adb-tls-connect._tcp"))
+        self.assertTrue(is_wireless_serial("adb-12345._adb._tcp"))
+        self.assertFalse(is_wireless_serial("ALSFBB5C22000074"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,7 @@ from scrcpy_manager import (
     is_valid_ipv4,
     is_valid_package_name,
     is_valid_port,
+    is_wireless_serial,
     quote_command,
 )
 
@@ -699,7 +700,9 @@ class AgentService:
             self.manager.get_profile(profile_or_serial)
         except ValueError:
             device = Device(
-                serial=profile_or_serial, state="device", kind="WIRELESS" if ":" in profile_or_serial else "USB"
+                serial=profile_or_serial,
+                state="device",
+                kind="WIRELESS" if is_wireless_serial(profile_or_serial) else "USB",
             )
             profile = {
                 "nickname": profile_or_serial,

@@ -366,6 +366,11 @@ def is_valid_new_display(value: str) -> bool:
     return w.isdigit() and h.isdigit() and int(w) > 0 and int(h) > 0
 
 
+def is_wireless_serial(serial: str) -> bool:
+    """Return True if an ADB serial identifies a wireless TCP/mDNS endpoint."""
+    return ":" in serial or "._adb-tls-" in serial or "._adb._tcp" in serial
+
+
 def is_profile_bool_yes(value: str) -> bool:
     """Check if a profile boolean string represents 'yes'.
 
@@ -871,7 +876,7 @@ class ScrcpyManager:
             serial, state = parts[0], parts[1]
             if state != "device":
                 continue
-            kind = "WIRELESS" if ":" in serial else "USB"
+            kind = "WIRELESS" if is_wireless_serial(serial) else "USB"
             model = self.adb_shell(serial, ["getprop", "ro.product.model"])
             android = self.adb_shell(serial, ["getprop", "ro.build.version.release"])
             profile_name = self.profile_name_for_serial(serial)
