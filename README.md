@@ -115,6 +115,10 @@ If you have [Bun](https://bun.sh) installed, you can also run the optional [Anom
 cd opentui
 bun install
 bun run start
+
+# Or compile a standalone Windows binary (opentui/dist/scrctrl-tui.exe):
+bun run build
+.\dist\scrctrl-tui.exe
 ```
 
 ---

@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 export interface ConnectedDevice {
   serial: string;
@@ -85,7 +86,28 @@ export interface ConnectResult {
   output?: string;
 }
 
-const REPO_ROOT = resolve(import.meta.dir, "..", "..");
+export function resolveRepoRoot(): string {
+  const candidates: string[] = [];
+  const envRoot = process.env.SCRCTRL_ROOT?.trim();
+  if (envRoot) {
+    candidates.push(resolve(envRoot));
+  }
+  const cwd = process.cwd();
+  candidates.push(cwd, resolve(cwd, ".."), resolve(cwd, "..", ".."));
+  const execDir = dirname(process.execPath);
+  candidates.push(execDir, resolve(execDir, ".."), resolve(execDir, "..", ".."));
+  if (!import.meta.dir.startsWith("$bunfs")) {
+    candidates.push(resolve(import.meta.dir, "..", ".."));
+  }
+  for (const dir of candidates) {
+    if (existsSync(resolve(dir, "scrcpy_cli.py"))) {
+      return dir;
+    }
+  }
+  return resolve(import.meta.dir, "..", "..");
+}
+
+const REPO_ROOT = resolveRepoRoot();
 const CLI_PATH = resolve(REPO_ROOT, "scrcpy_cli.py");
 
 let cachedPythonCmd: string[] | null = null;
@@ -235,8 +257,51 @@ export async function connectWireless(ipport: string): Promise<ConnectResult> {
   return runAgentJson<ConnectResult>(["connect-wireless", ipport]);
 }
 
-export async function launchProfile(profileName: string): Promise<LaunchResult> {
-  return runAgentJson<LaunchResult>(["launch-profile", profileName]);
+export async function launchProfile(
+  profileName: string,
+  options: { quality?: string; extra?: string[] } = {},
+): Promise<LaunchResult> {
+  const args = ["launch-profile", profileName];
+  if (options.quality) {
+    args.push("--quality", options.quality);
+  }
+  for (const flag of options.extra ?? []) {
+    args.push("--extra", flag);
+  }
+  return runAgentJson<LaunchResult>(args);
+}
+
+export async function pairWireless(ipport: string, pairingCode: string): Promise<{ success: boolean; message: string }> {
+  return runAgentJson<{ success: boolean; message: string }>(["pair-wireless", ipport, pairingCode, "--confirm"]);
+}
+
+export async function launchApp(
+  serial: string,
+  pkg: string,
+  mode: "mirror" | "virtual" | "app_only" = "virtual",
+): Promise<LaunchResult> {
+  const args = ["launch-app", serial, pkg, "--mode", mode];
+  if (mode === "virtual") {
+    args.push("--flex-display");
+  }
+  return runAgentJson<LaunchResult>(args);
+}
+
+export async function forwardPort(
+  profileOrSerial: string,
+  localPort: number,
+  remotePort: number,
+): Promise<{ success: boolean; local: string; remote: string; message: string }> {
+  return runAgentJson<{ success: boolean; local: string; remote: string; message: string }>([
+    "forward-port",
+    profileOrSerial,
+    String(localPort),
+    String(remotePort),
+  ]);
+}
+
+export async function shutdownAdb(): Promise<{ exit_code: number; output?: string }> {
+  return runAgentJson<{ exit_code: number; output?: string }>(["shutdown-adb", "--confirm"]);
 }
 
 export async function startMirror(profileOrSerial: string): Promise<LaunchResult> {

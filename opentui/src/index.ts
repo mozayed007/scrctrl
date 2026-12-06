@@ -1,5 +1,7 @@
 import {
   BoxRenderable,
+  InputRenderable,
+  InputRenderableEvents,
   SelectRenderable,
   SelectRenderableEvents,
   TextRenderable,
@@ -15,14 +17,19 @@ import {
   connectWireless,
   discoverWireless,
   formatBridgeError,
+  forwardPort,
   getDevices,
   getDoctor,
   getProfiles,
   getScrcpyVersion,
   getShortcuts,
+  launchApp,
   launchLinuxLab,
   launchProfile,
+  pairWireless,
   quickLaunch,
+  resolveRepoRoot,
+  shutdownAdb,
   startMirror,
   type BuildCommandResult,
   type ConnectedDevice,
@@ -251,7 +258,7 @@ async function main(): Promise<void> {
   const keysText = new TextRenderable(renderer, {
     id: "keys",
     content:
-      "[Tab] Pane  [Enter] Launch  [T] Linux Lab  [X] Termux:X11  [C] Command  [F] WiFi  [L] Quick  [R] Sync  [D] Doctor  [H] Help  [Q] Quit",
+      "[Tab] Pane [Enter] Launch [O] Opts [T] Linux [X] X11 [P] App [G] Forward [F] WiFi [W] Connect [V] Cmd [L] Quick [K] StopADB [D] Doc [H] Help [Q] Quit",
     fg: COLORS.hint,
   });
 
@@ -303,7 +310,24 @@ async function main(): Promise<void> {
     options: [],
   });
 
+  const overlayInput = new InputRenderable(renderer, {
+    id: "overlay-input",
+    width: "100%",
+    backgroundColor: COLORS.bg,
+    textColor: COLORS.text,
+    focusedBackgroundColor: COLORS.bg,
+    focusedTextColor: COLORS.selectedText,
+    placeholder: "",
+    visible: false,
+  });
+
+  type OverlayMode = "none" | "text" | "discover" | "launch-options" | "input" | "confirm-shutdown";
+  let overlayMode: OverlayMode = "none";
+  let onInputSubmit: ((val: string) => void) | null = null;
+  let launchOptionsTarget: DeviceProfile | null = null;
+
   overlayBox.add(overlayBody);
+  overlayBox.add(overlayInput);
   overlayBox.add(overlaySelect);
   renderer.root.add(overlayBox);
 
@@ -314,7 +338,9 @@ async function main(): Promise<void> {
 
   function applyFocus(): void {
     if (overlayOpen) {
-      if (overlaySelect.visible) {
+      if (overlayInput.visible) {
+        overlayInput.focus();
+      } else if (overlaySelect.visible) {
         overlaySelect.focus();
       }
       return;
@@ -336,25 +362,77 @@ async function main(): Promise<void> {
 
   function closeOverlay(): void {
     overlayOpen = false;
+    overlayMode = "none";
+    onInputSubmit = null;
+    launchOptionsTarget = null;
     overlayBox.visible = false;
     overlaySelect.visible = false;
+    overlayInput.visible = false;
+    overlayInput.blur();
     applyFocus();
   }
 
   function openTextOverlay(title: string, body: string): void {
     overlayOpen = true;
+    overlayMode = "text";
     overlayBox.title = ` ${title} (Esc to close) `;
     overlayBody.content = body;
     overlayBody.visible = true;
+    overlayInput.visible = false;
     overlaySelect.visible = false;
     overlayBox.visible = true;
   }
 
+  function openInputOverlay(
+    title: string,
+    promptText: string,
+    placeholder: string,
+    initialValue: string,
+    submitHandler: (value: string) => void,
+  ): void {
+    overlayOpen = true;
+    overlayMode = "input";
+    onInputSubmit = submitHandler;
+    overlayBox.title = ` ${title} (Enter to submit · Esc to cancel) `;
+    overlayBody.content = promptText;
+    overlayBody.visible = true;
+    overlaySelect.visible = false;
+    overlayInput.placeholder = placeholder;
+    overlayInput.value = initialValue;
+    overlayInput.visible = true;
+    overlayBox.visible = true;
+    overlayInput.focus();
+  }
+
   function openDiscoverOverlay(found: DiscoveredWirelessDevice[]): void {
     overlayOpen = true;
-    overlayBox.title = ` Wireless Discovery (${found.length}) · Enter to connect · Esc to close `;
+    overlayMode = "discover";
+    overlayBox.title = ` Wireless Discovery (${found.length}) · Enter to connect/pair · Esc to close `;
     overlayBody.visible = false;
+    overlayInput.visible = false;
     overlaySelect.options = found.map(formatDiscoveredOption);
+    overlaySelect.visible = true;
+    overlayBox.visible = true;
+    overlaySelect.focus();
+  }
+
+  function openLaunchOptionsOverlay(profile: DeviceProfile): void {
+    overlayOpen = true;
+    overlayMode = "launch-options";
+    launchOptionsTarget = profile;
+    overlayBox.title = ` Launch Options: ${profile.nickname} · Enter to launch · Esc to close `;
+    overlayBody.visible = false;
+    overlayInput.visible = false;
+    overlaySelect.options = [
+      { name: "Quality: low (2M / 30fps)", description: "One-off override preserving profile codecs", value: { quality: "low" } },
+      { name: "Quality: balanced (8M / 60fps)", description: "One-off override preserving profile codecs", value: { quality: "balanced" } },
+      { name: "Quality: high (12M / 60fps / 1080p)", description: "One-off override preserving profile codecs", value: { quality: "high" } },
+      { name: "Quality: ultra (32M / 120fps / 1440p)", description: "One-off override preserving profile codecs", value: { quality: "ultra" } },
+      { name: "Flag: --fullscreen", description: "Launch profile in fullscreen mode", value: { extra: ["--fullscreen"] } },
+      { name: "Flag: --turn-screen-off", description: "Turn tablet/phone screen off while mirroring", value: { extra: ["--turn-screen-off"] } },
+      { name: "Flag: --no-control (read-only watch)", description: "View only without sending input", value: { extra: ["--no-control"] } },
+      { name: "Flag: --always-on-top", description: "Pin scrcpy window above other windows", value: { extra: ["--always-on-top"] } },
+    ];
     overlaySelect.visible = true;
     overlayBox.visible = true;
     overlaySelect.focus();
@@ -565,20 +643,76 @@ async function main(): Promise<void> {
     void handleLaunchProfile((opt?.value as DeviceProfile | null) ?? null);
   });
 
+  overlayInput.on(InputRenderableEvents.ENTER, () => {
+    const val = overlayInput.value.trim();
+    const handler = onInputSubmit;
+    closeOverlay();
+    if (handler) {
+      handler(val);
+    }
+  });
+
   overlaySelect.on(SelectRenderableEvents.ITEM_SELECTED, (_idx: number, opt: SelectOption) => {
+    if (overlayMode === "launch-options") {
+      const target = launchOptionsTarget;
+      const picked = opt?.value as { quality?: string; extra?: string[] } | null;
+      closeOverlay();
+      if (!target || !picked) {
+        return;
+      }
+      setStatus(`Launching '${target.nickname}' with options...`, COLORS.warn);
+      void launchProfile(target.name, picked)
+        .then((res) => {
+          setStatus(
+            res.pid ? `Launched '${target.nickname}' (pid ${res.pid}).` : `Launch status: ${res.status}.`,
+            COLORS.ok,
+          );
+        })
+        .catch((err) => {
+          setStatus(`Launch error: ${formatBridgeError(err)}`, COLORS.err);
+        });
+      return;
+    }
+
     const picked = opt?.value as DiscoveredWirelessDevice | null;
     if (!picked) {
       return;
     }
     closeOverlay();
     if (picked.service_type === "_adb-tls-pairing._tcp") {
-      setStatus(`Pairing required for ${picked.ipport}. Run: py scrcpy_cli.py agent pair-wireless ${picked.ipport} <CODE> --confirm`, COLORS.warn);
+      openInputOverlay(
+        `Pair ${picked.name} (${picked.ipport})`,
+        "Enter the 6-digit Wireless Debugging pairing code shown on your device:",
+        "123456",
+        "",
+        (code) => {
+          if (!code) {
+            setStatus("Pairing cancelled (empty code).", COLORS.warn);
+            return;
+          }
+          setStatus(`Pairing with ${picked.ipport}...`, COLORS.warn);
+          void pairWireless(picked.ipport, code)
+            .then((res) => {
+              setStatus(
+                res.success ? `Paired with ${picked.ipport}. Refreshing...` : `Pair failed: ${res.message}`,
+                res.success ? COLORS.ok : COLORS.err,
+              );
+              return refreshAll();
+            })
+            .catch((err) => {
+              setStatus(`Pair error: ${formatBridgeError(err)}`, COLORS.err);
+            });
+        },
+      );
       return;
     }
     setStatus(`Connecting to ${picked.ipport}...`, COLORS.warn);
     void connectWireless(picked.ipport)
       .then((res) => {
-        setStatus(res.success ? `Connected to ${res.serial ?? picked.ipport}.` : `Connect failed: ${res.message}`, res.success ? COLORS.ok : COLORS.err);
+        setStatus(
+          res.success ? `Connected to ${res.serial ?? picked.ipport}.` : `Connect failed: ${res.message}`,
+          res.success ? COLORS.ok : COLORS.err,
+        );
         return refreshAll();
       })
       .catch((err) => {
@@ -593,6 +727,24 @@ async function main(): Promise<void> {
     }
     if (key.name === "escape" && overlayOpen) {
       closeOverlay();
+      return;
+    }
+    if (overlayOpen && overlayMode === "confirm-shutdown") {
+      if (key.name === "y") {
+        closeOverlay();
+        setStatus("Stopping ADB server...", COLORS.warn);
+        void shutdownAdb()
+          .then(() => {
+            setStatus("ADB server stopped.", COLORS.ok);
+            return refreshAll();
+          })
+          .catch((err) => {
+            setStatus(`Shutdown ADB error: ${formatBridgeError(err)}`, COLORS.err);
+          });
+      } else if (key.name === "n") {
+        closeOverlay();
+        setStatus("Shutdown ADB cancelled.", COLORS.muted);
+      }
       return;
     }
     if (key.name === "q" && !overlayOpen) {
@@ -622,12 +774,122 @@ async function main(): Promise<void> {
         });
       return;
     }
+    if (key.name === "o") {
+      const profile = resolvePreviewProfile();
+      if (!profile) {
+        setStatus("Select a profile first [Tab] to use Launch Options.", COLORS.warn);
+        return;
+      }
+      openLaunchOptionsOverlay(profile);
+      return;
+    }
+    if (key.name === "p") {
+      const device = getSelectedValue<ConnectedDevice>(devicesSelect) ?? devices[0] ?? null;
+      if (!device) {
+        setStatus("No connected device found for Quick App.", COLORS.warn);
+        return;
+      }
+      openInputOverlay(
+        `Quick App on ${device.nickname || device.serial}`,
+        "Enter Android package name to launch in a resizable virtual display:",
+        "com.android.settings",
+        "",
+        (pkg) => {
+          if (!pkg) {
+            return;
+          }
+          setStatus(`Launching ${pkg} on ${device.serial}...`, COLORS.warn);
+          void launchApp(device.serial, pkg, "virtual")
+            .then((res) => {
+              setStatus(
+                res.pid ? `Launched ${pkg} (pid ${res.pid}).` : `Quick App status: ${res.status}.`,
+                COLORS.ok,
+              );
+            })
+            .catch((err) => {
+              setStatus(`Quick App error: ${formatBridgeError(err)}`, COLORS.err);
+            });
+        },
+      );
+      return;
+    }
+    if (key.name === "g") {
+      const target = resolveLinuxTarget();
+      if (!target) {
+        setStatus("Select a device or profile first to forward a TCP port.", COLORS.warn);
+        return;
+      }
+      openInputOverlay(
+        `Forward TCP Port (${target})`,
+        "Enter local:remote ports (e.g. 2222:22 for Linux Lab SSH):",
+        "2222:22",
+        "2222:22",
+        (spec) => {
+          const [localStr, remoteStr] = spec.split(":");
+          const localPort = Number(localStr);
+          const remotePort = Number(remoteStr);
+          if (!Number.isInteger(localPort) || !Number.isInteger(remotePort)) {
+            setStatus("Invalid port spec. Expected local:remote (e.g. 2222:22).", COLORS.err);
+            return;
+          }
+          setStatus(`Forwarding tcp:${localPort} -> tcp:${remotePort} on ${target}...`, COLORS.warn);
+          void forwardPort(target, localPort, remotePort)
+            .then((res) => {
+              setStatus(
+                res.success ? `Forwarded ${res.local} -> ${res.remote}.` : `Forward failed: ${res.message}`,
+                res.success ? COLORS.ok : COLORS.err,
+              );
+            })
+            .catch((err) => {
+              setStatus(`Forward error: ${formatBridgeError(err)}`, COLORS.err);
+            });
+        },
+      );
+      return;
+    }
+    if (key.name === "w") {
+      openInputOverlay(
+        "Connect Wireless ADB",
+        "Enter IP:PORT from Wireless Debugging (e.g. 192.168.1.6:46763):",
+        "192.168.1.6:5555",
+        "",
+        (ipport) => {
+          if (!ipport) {
+            return;
+          }
+          setStatus(`Connecting to ${ipport}...`, COLORS.warn);
+          void connectWireless(ipport)
+            .then((res) => {
+              setStatus(
+                res.success ? `Connected to ${res.serial ?? ipport}.` : `Connect failed: ${res.message}`,
+                res.success ? COLORS.ok : COLORS.err,
+              );
+              return refreshAll();
+            })
+            .catch((err) => {
+              setStatus(`Connect error: ${formatBridgeError(err)}`, COLORS.err);
+            });
+        },
+      );
+      return;
+    }
+    if (key.name === "k") {
+      overlayOpen = true;
+      overlayMode = "confirm-shutdown";
+      overlayBox.title = " Confirm Shutdown ADB ";
+      overlayBody.content = "Disconnect all ADB devices and stop the ADB server?\n\nPress [Y] to confirm or [N] / [Esc] to cancel.";
+      overlayBody.visible = true;
+      overlayInput.visible = false;
+      overlaySelect.visible = false;
+      overlayBox.visible = true;
+      return;
+    }
     if (key.name === "f") {
       setStatus("Scanning mDNS for wireless-debuggable devices...", COLORS.warn);
       void discoverWireless()
         .then((found) => {
           if (found.length === 0) {
-            setStatus("No wireless-debuggable devices advertised via mDNS.", COLORS.warn);
+            setStatus("No wireless-debuggable devices advertised via mDNS. Press [W] to connect by IP:PORT.", COLORS.warn);
             return;
           }
           openDiscoverOverlay(found);
@@ -658,15 +920,25 @@ async function main(): Promise<void> {
       handleLaunchLinux("Termux:X11", TERMUX_X11_PACKAGE);
       return;
     }
-    if (key.name === "c") {
+    if (key.name === "v" || key.name === "c") {
       handlePreviewCommand();
       return;
     }
     if (key.name === "h") {
       void getShortcuts()
         .then((list) => {
-          const lines = list.slice(0, 22).map((s) => `${s.shortcuts.join(", ").padEnd(20)} ${s.action}`);
-          openTextOverlay("scrcpy Keyboard Shortcuts", lines.join("\n"));
+          const appKeys = [
+            "OpenTUI Keys:",
+            "  Tab / Enter   Switch pane / launch selected device or profile",
+            "  O / V         Launch options override / preview scrcpy command",
+            "  T / X / P / G Linux Lab / Termux:X11 / Quick App / Forward Port",
+            "  F / W / K     Discover WiFi (pair/connect) / Manual IP:PORT / Stop ADB",
+            "  L / R / D / Q Quick launch / Refresh / Doctor / Quit",
+            "",
+            "scrcpy Window Shortcuts:",
+            ...list.slice(0, 14).map((s) => `  ${s.shortcuts.join(", ").padEnd(18)} ${s.action}`),
+          ];
+          openTextOverlay("ScrCtrl & scrcpy Shortcuts", appKeys.join("\n"));
         })
         .catch((err) => {
           setStatus(`Shortcuts error: ${formatBridgeError(err)}`, COLORS.err);
@@ -682,6 +954,20 @@ async function main(): Promise<void> {
       void refreshAll({ silent: true });
     }
   }, AUTO_REFRESH_MS);
+}
+
+if (process.argv.includes("--check") || process.argv.includes("--version")) {
+  const root = resolveRepoRoot();
+  const [version, savedProfiles] = await Promise.all([getScrcpyVersion(), getProfiles()]);
+  console.log(
+    JSON.stringify({
+      app: "scrctrl-opentui",
+      repoRoot: root,
+      scrcpyVersion: version,
+      profileCount: savedProfiles.length,
+    }),
+  );
+  process.exit(0);
 }
 
 main().catch((err) => {
