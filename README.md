@@ -107,6 +107,16 @@ To install the package and the optional TUI dependency together:
 pip install -e ".[tui]"
 ```
 
+### 5. (Optional) Companion OpenTUI Frontend (Zig + Bun)
+
+If you have [Bun](https://bun.sh) installed, you can also run the optional [Anomaly OpenTUI](https://opentui.com) companion frontend in `opentui/`, which talks to `scrcpy_cli.py agent --json` over a typed subprocess bridge:
+
+```bash
+cd opentui
+bun install
+bun run start
+```
+
 ---
 
 ## :zap: Quick Start

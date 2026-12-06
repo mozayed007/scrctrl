@@ -16,6 +16,8 @@
 node_modules/
 package.json
 bun.lock
+!opentui/package.json
+!opentui/bun.lock
 bun.lockb
 package-lock.json
 yarn.lock

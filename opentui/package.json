@@ -1,0 +1,19 @@
+{
+  "name": "scrctrl-opentui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional Anomaly OpenTUI (Zig + Bun) companion frontend for ScrCtrl",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@opentui/core": "^0.9.13"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
