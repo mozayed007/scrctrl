@@ -227,6 +227,22 @@ Session ids are UUID-backed and persisted CLI sessions re-check foreground packa
 
 CLI sessions persist under `%TEMP%\scrctrl-agent\sessions`, so the same `session_id` can be reused across separate `scrctrl agent` commands. See [`docs/agent-cua-smoke.md`](docs/agent-cua-smoke.md) for a live-device smoke workflow.
 
+### Linux Lab (HONOR MagicPad / Android AVF)
+
+Launch Android's built-in Linux Terminal (`com.android.virtualization.terminal` on Android Virtualization Framework / HONOR MagicPad) in a dedicated resizable `1920x1080/160` virtual display with UHID keyboard/mouse and `--shortcut-mod=rctrl` (so Left Alt and Super pass through cleanly to the Linux VM):
+
+- **Textual TUI & OpenTUI**: press `[T]` to launch Linux Lab on the selected device.
+- **CLI / Agent**:
+  ```bash
+  py scrcpy_cli.py agent linux-lab <profile>
+  ```
+- **SSH / Dev Port Forwarding**: forward a local port to the device's Linux VM over ADB so you can connect directly from your Windows terminal or IDE:
+  ```bash
+  # Using ScrCtrl agent CLI (or `adb forward tcp:2222 tcp:22`)
+  py scrcpy_cli.py agent forward-port <profile> 2222 22
+  ssh -p 2222 <user>@127.0.0.1
+  ```
+
 ### Convenience Wrappers
 
 Each subcommand has a thin wrapper in `scripts\`:

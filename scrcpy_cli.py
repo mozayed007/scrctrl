@@ -455,6 +455,12 @@ def build_parser() -> argparse.ArgumentParser:
     launch_linux_lab.add_argument("--foreground", action="store_true", help="Wait for scrcpy instead of detaching")
     add_json_flag(launch_linux_lab)
 
+    forward_port = agent_subparsers.add_parser("forward-port", help="Forward a local TCP port to a device port")
+    forward_port.add_argument("profile_or_serial")
+    forward_port.add_argument("local_port", type=int)
+    forward_port.add_argument("remote_port", type=int)
+    add_json_flag(forward_port)
+
     start_mirror = agent_subparsers.add_parser("start-mirror", help="Start mirroring a profile or serial")
     start_mirror.add_argument("profile_or_serial")
     start_mirror.add_argument("--foreground", action="store_true", help="Wait for scrcpy instead of detaching")
@@ -616,6 +622,8 @@ def run_agent_command(
         raw_args = list(args.args)
         if raw_args and raw_args[0] == "--":
             raw_args = raw_args[1:]
+        while raw_args and raw_args[-1] == "--json":
+            raw_args.pop()
         return _print_agent_json(service.validate_scrcpy_args(raw_args))
     if agent_command == "list-apps":
         return _print_agent_json(service.list_apps(args.serial))
@@ -684,6 +692,8 @@ def run_agent_command(
                 detach=not args.foreground,
             )
         )
+    if agent_command == "forward-port":
+        return _print_agent_json(service.forward_port(args.profile_or_serial, args.local_port, args.remote_port))
     if agent_command == "start-mirror":
         return _print_agent_json(service.start_mirror(args.profile_or_serial, detach=not args.foreground))
     if agent_command == "session-start":

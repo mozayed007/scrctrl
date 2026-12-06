@@ -51,11 +51,31 @@ export interface DoctorResult {
   checks: DoctorCheck[];
 }
 
+export const LINUX_LAB_PACKAGE = "com.android.virtualization.terminal";
+export const TERMUX_X11_PACKAGE = "com.termux.x11";
+export const DEFAULT_AGENT_TIMEOUT_MS = 20_000;
+
+export interface BuildCommandResult {
+  profile: string;
+  connection: string;
+  connection_type: string;
+  args: string[];
+  command: string[];
+  command_text: string;
+}
+
+export interface RunAgentOptions {
+  timeoutMs?: number;
+}
+
 export interface LaunchResult {
   status: string;
   pid?: number;
   exit_code?: number;
   output?: string;
+  serial?: string;
+  package?: string;
+  args?: string[];
 }
 
 export interface ConnectResult {
@@ -95,7 +115,42 @@ function resolvePythonCommand(): string[] {
   return cachedPythonCmd;
 }
 
-export async function runAgentJson<T>(agentArgs: string[]): Promise<T> {
+export function formatBridgeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const compact = raw.replace(/\s+/g, " ").trim();
+  return compact.length > 220 ? `${compact.slice(0, 217)}...` : compact;
+}
+
+function formatAgentErrorDetail(raw: string, exitCode: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return `exit code ${exitCode}`;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null && "error" in parsed && typeof parsed.error === "string") {
+      return parsed.error.trim() || `exit code ${exitCode}`;
+    }
+  } catch {
+    // Non-JSON stderr/stdout; fall through to text formatting
+  }
+  if (trimmed.includes("Traceback (most recent call last):")) {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const lastLine = lines[lines.length - 1];
+    if (lastLine) {
+      return lastLine;
+    }
+  }
+  const singleLine = trimmed.replace(/\s+/g, " ");
+  return singleLine.length > 220 ? `${singleLine.slice(0, 217)}...` : singleLine;
+}
+
+export async function runAgentJson<T>(agentArgs: string[], options?: RunAgentOptions): Promise<T> {
+  const subcommand = agentArgs[0] ?? "command";
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
   const cmd = [...resolvePythonCommand(), CLI_PATH, "agent", ...agentArgs, "--json"];
   const proc = Bun.spawn(cmd, {
     cwd: REPO_ROOT,
@@ -103,22 +158,48 @@ export async function runAgentJson<T>(agentArgs: string[]): Promise<T> {
     stderr: "pipe",
   });
 
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-  if (exitCode !== 0) {
-    const detail = (stderr || stdout).trim() || `exit code ${exitCode}`;
-    throw new Error(`scrctrl agent ${agentArgs[0] ?? ""} failed: ${detail}`);
-  }
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // Ignore if process already exited
+      }
+      reject(new Error(`scrctrl agent ${subcommand} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
 
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    throw new Error(`scrctrl agent ${agentArgs[0] ?? ""} returned empty output`);
+  try {
+    const [stdout, stderr, exitCode] = await Promise.race([
+      Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]),
+      timeoutPromise,
+    ]);
+
+    if (exitCode !== 0) {
+      const detail = formatAgentErrorDetail(stderr || stdout, exitCode);
+      throw new Error(`scrctrl agent ${subcommand} failed: ${detail}`);
+    }
+
+    const trimmed = stdout.trim();
+    if (!trimmed) {
+      throw new Error(`scrctrl agent ${subcommand} returned empty output`);
+    }
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      throw new Error(`scrctrl agent ${subcommand} returned invalid JSON`);
+    }
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
-  return JSON.parse(trimmed) as T;
 }
 
 export async function getDevices(): Promise<ConnectedDevice[]> {
@@ -166,6 +247,15 @@ export async function quickLaunch(): Promise<LaunchResult> {
   return runAgentJson<LaunchResult>(["quick-launch"]);
 }
 
-export async function launchLinuxLab(profileOrSerial: string): Promise<LaunchResult> {
-  return runAgentJson<LaunchResult>(["linux-lab", profileOrSerial]);
+export async function buildCommand(profileName: string): Promise<BuildCommandResult> {
+  return runAgentJson<BuildCommandResult>(["build-command", profileName]);
+}
+
+export async function launchLinuxLab(profileOrSerial: string, pkg?: string): Promise<LaunchResult> {
+  const args = ["linux-lab", profileOrSerial];
+  const trimmedPkg = pkg?.trim();
+  if (trimmedPkg) {
+    args.push("--package", trimmedPkg);
+  }
+  return runAgentJson<LaunchResult>(args);
 }

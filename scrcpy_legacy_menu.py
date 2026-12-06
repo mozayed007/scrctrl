@@ -323,17 +323,7 @@ class LegacyMenu(ScrcpyManager):
             raise RuntimeError(f"Invalid package name format: {package_name}")
 
         if mode_choice == "3":
-            completed = self.adb(
-                "-s",
-                selected.serial,
-                "shell",
-                "monkey",
-                "-p",
-                package_name,
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
-            )
+            completed = self.start_app(selected.serial, package_name)
             print((completed.stdout or completed.stderr or "").strip())
             return completed.returncode
 

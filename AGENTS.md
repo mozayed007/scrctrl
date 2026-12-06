@@ -5,8 +5,9 @@
 ## Quick Reference
 
 - **Language**: Python 3.9+
-- **Entry points**: `scrcpy_cli.py` (CLI), `scrcpy_tui.py` (Textual TUI), `scrcpy_legacy_menu.py` (fallback menu)
+- **Entry points**: `scrcpy_cli.py` (CLI), `scrcpy_tui.py` (Textual TUI), `scrcpy_legacy_menu.py` (fallback menu), `opentui/` (optional Bun/TypeScript companion TUI)
 - **Core library**: `scrcpy_manager.py` (pure Python, no UI deps)
+- **Tests**: `tests/test_cli_manager.py`, `tests/test_agent.py`, `tests/test_tui.py` (headless Textual TUI tests, skipped if `textual` is not installed)
 - **Binaries**: `bin\scrcpy.exe`, `bin\adb.exe` (downloaded from official Genymobile releases)
 - **Config**: `config\devices.ini`, `config\quality.ini`, `config\lastused.ini`, `config\userprefs.ini`
 - **Key dependency**: `textual` (optional, for TUI)
@@ -19,6 +20,7 @@ scrcpy_tui.py   →  Textual App / MainScreen (imports screens + manager)
 scrcpy_tui_screens.py  →  Modal screens (ProfileEdit, Help, LaunchOptions, etc.)
 scrcpy_legacy_menu.py  →  input()-based menus (extends ScrcpyManager)
 scrcpy_manager.py  →  ScrcpyManager, Device, ADB wrappers, INI I/O, ProfileField schema
+opentui/        →  Optional Bun + Anomaly OpenTUI companion frontend (calls `scrcpy_cli.py agent --json`)
 ```
 
 The manager is the single source of truth for all scrcpy argument building.

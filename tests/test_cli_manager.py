@@ -59,6 +59,7 @@ class RecordingManager(DummyManager):
         mode_override: str | None = None,
         quality_override: str | None = None,
         detach: bool = False,
+        quiet: bool = False,
     ) -> int:
         self.launch_call = {
             "profile_name": profile_name,
@@ -68,6 +69,7 @@ class RecordingManager(DummyManager):
             "mode_override": mode_override,
             "quality_override": quality_override,
             "detach": detach,
+            "quiet": quiet,
         }
         return 0
 
@@ -172,6 +174,56 @@ class CliManagerTests(unittest.TestCase):
         self.assertTrue(serial_matches_profile("ALSFBB5C22000074", "ALSFBB5C22000074"))
         self.assertTrue(serial_matches_profile("adb-ALSFBB5C22000074-EgfqGh._adb-tls-connect._tcp", "ALSFBB5C22000074"))
         self.assertFalse(serial_matches_profile("adb-OTHER123-EgfqGh._adb-tls-connect._tcp", "ALSFBB5C22000074"))
+
+    def test_scrcpy_detached_quiet_redirects_stdio_to_devnull(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        import scrcpy_manager
+
+        manager = DummyManager()
+        manager.env = {}
+        with (
+            mock.patch.object(scrcpy_manager.SCRCPY_EXE.__class__, "exists", return_value=True),
+            mock.patch.object(subprocess, "Popen") as popen_mock,
+        ):
+            manager.scrcpy(["-s", "USB123"], detach=True, quiet=True)
+            _, kwargs = popen_mock.call_args
+            self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
+            self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+
+    def test_start_app_and_adb_forward_validate_inputs(self) -> None:
+        import subprocess
+
+        class AdbRecordingManager(DummyManager):
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, ...]] = []
+
+            def adb(
+                self, *args: str, check: bool = False, timeout: int | None = None
+            ) -> subprocess.CompletedProcess[str]:
+                del check, timeout
+                self.calls.append(args)
+                return subprocess.CompletedProcess(list(args), 0, stdout="ok", stderr="")
+
+        manager = AdbRecordingManager()
+        with self.assertRaises(ValueError):
+            manager.start_app("USB123", "not_a_package")
+        res = manager.start_app("USB123", "com.example.app")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(
+            manager.calls[-1],
+            ("-s", "USB123", "shell", "monkey", "-p", "com.example.app", "-c", "android.intent.category.LAUNCHER", "1"),
+        )
+
+        with self.assertRaises(ValueError):
+            manager.adb_forward("USB123", 0, 22)
+        with self.assertRaises(ValueError):
+            manager.adb_forward("USB123", 2222, 70000)
+        ok, msg = manager.adb_forward("USB123", 2222, 22)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "ok")
+        self.assertEqual(manager.calls[-1], ("-s", "USB123", "forward", "tcp:2222", "tcp:22"))
 
 
 if __name__ == "__main__":

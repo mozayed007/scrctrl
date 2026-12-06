@@ -26,7 +26,7 @@ class FakeManager(ScrcpyManager):
     def __init__(self) -> None:
         self.adb_calls: list[tuple[str, ...]] = []
         self.run_calls: list[list[str]] = []
-        self.scrcpy_calls: list[tuple[list[str], bool]] = []
+        self.scrcpy_calls: list[tuple[list[str], bool, bool]] = []
         self.shell_outputs: list[str] = []
 
     def list_devices(self) -> list[Device]:
@@ -112,9 +112,11 @@ class FakeManager(ScrcpyManager):
             return self.shell_outputs.pop(0)
         return "mCurrentFocus=Window{u0 com.example.app/.MainActivity}"
 
-    def scrcpy(self, args: Sequence[str], check: bool = False, detach: bool = False) -> int | Popen[Any]:
+    def scrcpy(
+        self, args: Sequence[str], check: bool = False, detach: bool = False, quiet: bool = False
+    ) -> int | Popen[Any]:
         del check
-        self.scrcpy_calls.append((list(args), detach))
+        self.scrcpy_calls.append((list(args), detach, quiet))
         if detach:
             return FakeProcess()  # type: ignore[return-value]
         return 0
@@ -692,6 +694,131 @@ class HardeningRegressionTests(unittest.TestCase):
         self.assertIn("--shortcut-mod=rctrl", result["args"])
         self.assertIn("--start-app=com.android.virtualization.terminal", result["args"])
         self.assertEqual(manager.scrcpy_calls[-1][1], True)
+        self.assertEqual(manager.scrcpy_calls[-1][2], True)
+
+    def test_validate_scrcpy_args_accepts_two_token_flags_and_scrctrl_emitted_flags(self) -> None:
+        accepted = validate_scrcpy_args(
+            [
+                "-s",
+                "USB123",
+                "--window-title",
+                "scrcpy - Main Phone (USB)",
+                "--video-buffer=20",
+                "--audio-buffer=30",
+                "--audio-output-buffer=10",
+                "--render-fit=letterbox",
+                "--orientation=90",
+                "--keep-active",
+                "--background-color=#234567",
+                "--power-off-on-close",
+                "--no-window-aspect-ratio-lock",
+                "--camera-ar=16:9",
+                "--print-fps",
+                "--disable-screensaver",
+                "--no-vd-system-decorations",
+            ]
+        )
+        self.assertTrue(accepted["ok"], accepted["errors"])
+
+        missing_val = validate_scrcpy_args(["-s", "--no-control"])
+        self.assertFalse(missing_val["ok"])
+
+        stray_after_bool = validate_scrcpy_args(["--no-control", "stray-token"])
+        self.assertFalse(stray_after_bool["ok"])
+
+    def test_validate_scrcpy_args_cli_strips_trailing_json_flag(self) -> None:
+        service = AgentService(FakeManager())
+        args = build_parser().parse_args(
+            ["agent", "validate-scrcpy-args", "--", "-s", "USB123", "--no-control", "--json"]
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            rc = run_agent_command(args, service)
+
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"], payload["errors"])
+        self.assertEqual(payload["args"], ["-s", "USB123", "--no-control"])
+
+    def test_action_log_and_ui_nodes_are_capped(self) -> None:
+        manager = FakeManager()
+        service = AgentService(manager)
+        session = service.android_session_start("USB123", "cap test")["session"]
+        session_id = session["session_id"]
+
+        for idx in range(215):
+            service.android_tap(session_id, idx, idx)
+
+        self.assertEqual(len(service.sessions[session_id].action_log), 200)
+        self.assertEqual(service.sessions[session_id].action_log[-1].details, {"x": 214, "y": 214})
+
+        many_nodes_xml = (
+            "<hierarchy>" + "".join(f'<node text="item-{i}" clickable="true" />' for i in range(300)) + "</hierarchy>"
+        )
+        nodes, truncated = AndroidComputer._summarize_ui_nodes(many_nodes_xml)
+        self.assertEqual(len(nodes), 250)
+        self.assertTrue(truncated)
+
+        small_nodes, small_truncated = AndroidComputer._summarize_ui_nodes('<hierarchy><node text="one" /></hierarchy>')
+        self.assertEqual(len(small_nodes), 1)
+        self.assertFalse(small_truncated)
+
+    def test_dump_ui_uses_unique_tmp_path_and_cleans_up(self) -> None:
+        manager = FakeManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            computer = AndroidComputer(manager, "USB123", Path(tmp))
+            result = computer.dump_ui()
+
+        self.assertEqual(result["truncated"], False)
+        dump_call = manager.adb_calls[0]
+        rm_call = manager.adb_calls[-1]
+        self.assertTrue(dump_call[-1].startswith("/data/local/tmp/scrctrl-ui-"))
+        self.assertEqual(rm_call, ("-s", "USB123", "shell", "rm", "-f", dump_call[-1]))
+
+    def test_forward_port_service_cli_and_mcp(self) -> None:
+        manager = FakeManager()
+        service = AgentService(manager)
+
+        result = service.forward_port("MainPhone", 2222, 22)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["serial"], "USB123")
+        self.assertEqual(manager.adb_calls[-1], ("-s", "USB123", "forward", "tcp:2222", "tcp:22"))
+
+        args = build_parser().parse_args(["agent", "forward-port", "USB123", "8080", "80", "--json"])
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            rc = run_agent_command(args, service)
+        cli_payload = json.loads(stdout.getvalue())
+        self.assertEqual(rc, 0)
+        self.assertTrue(cli_payload["success"])
+        self.assertEqual(manager.adb_calls[-1], ("-s", "USB123", "forward", "tcp:8080", "tcp:80"))
+
+        server = ScrcpyMcpServer(service)
+        mcp_resp = server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "forward_port",
+                    "arguments": {"profile_or_serial": "USB123", "local_port": 3000, "remote_port": 3000},
+                },
+            }
+        )
+        mcp_payload = json.loads(mcp_resp["result"]["content"][0]["text"])  # type: ignore[index]
+        self.assertTrue(mcp_payload["success"])
+
+        with self.assertRaises(ValueError):
+            service.forward_port("USB123", 0, 22)
+
+    def test_agent_detached_launches_pass_quiet_true(self) -> None:
+        manager = FakeManager()
+        service = AgentService(manager)
+
+        service.launch_app("USB123", "com.example.app", mode="mirror", detach=True)
+        self.assertEqual(manager.scrcpy_calls[-1][2], True)
+
+        service.start_mirror("USB123", detach=True)
+        self.assertEqual(manager.scrcpy_calls[-1][2], True)
 
 
 if __name__ == "__main__":

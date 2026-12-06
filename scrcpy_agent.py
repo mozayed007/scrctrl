@@ -118,6 +118,8 @@ _RISKY_TEXT_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (pattern, re.compile(rf"\b{re.escape(pattern)}\b", re.IGNORECASE)) for pattern in RISKY_TEXT_PATTERNS
 )
 MAX_WAIT_SECONDS = 60.0
+MAX_ACTION_LOG_ENTRIES = 200
+MAX_UI_NODES = 250
 _SHELL_META_RE = re.compile(r"([\"'`$\\;&|<>(){}\[\]*?!#~])")
 _KEYEVENT_RE = re.compile(r"^(?:\d+|[A-Z0-9_]+)$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -218,7 +220,7 @@ class AndroidSession:
                 timestamp=float(item.get("timestamp", 0.0)),
                 details=dict(item.get("details", {})),
             )
-            for item in data.get("action_log", [])
+            for item in data.get("action_log", [])[-MAX_ACTION_LOG_ENTRIES:]
         ]
         return session
 
@@ -265,26 +267,34 @@ class AndroidComputer:
         return result
 
     def dump_ui(self) -> dict[str, Any]:
-        remote_path = "/sdcard/window_dump.xml"
+        remote_path = f"/data/local/tmp/scrctrl-ui-{uuid.uuid4().hex}.xml"
         dump = self.manager.adb("-s", self.serial, "shell", "uiautomator", "dump", remote_path)
         if dump.returncode != 0:
-            err = (dump.stderr or dump.stdout or "").strip()
-            raise RuntimeError(f"ADB uiautomator dump failed (exit {dump.returncode}): {err or 'unknown error'}")
-        xml_result = self.manager.adb("-s", self.serial, "exec-out", "cat", remote_path)
-        if xml_result.returncode != 0:
-            err = (xml_result.stderr or xml_result.stdout or "").strip()
-            raise RuntimeError(f"ADB UI dump read failed (exit {xml_result.returncode}): {err or 'unknown error'}")
-        xml_text = (xml_result.stdout or "").strip()
+            remote_path = "/sdcard/window_dump.xml"
+            dump = self.manager.adb("-s", self.serial, "shell", "uiautomator", "dump", remote_path)
+            if dump.returncode != 0:
+                err = (dump.stderr or dump.stdout or "").strip()
+                raise RuntimeError(f"ADB uiautomator dump failed (exit {dump.returncode}): {err or 'unknown error'}")
+        try:
+            xml_result = self.manager.adb("-s", self.serial, "exec-out", "cat", remote_path)
+            if xml_result.returncode != 0:
+                err = (xml_result.stderr or xml_result.stdout or "").strip()
+                raise RuntimeError(f"ADB UI dump read failed (exit {xml_result.returncode}): {err or 'unknown error'}")
+            xml_text = (xml_result.stdout or "").strip()
+        finally:
+            with contextlib.suppress(Exception):
+                self.manager.adb("-s", self.serial, "shell", "rm", "-f", remote_path)
         stem = _safe_artifact_stem(self.serial)
         path = self.artifact_dir / f"{stem}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.xml"
         path.write_text(xml_text, encoding="utf-8")
-        nodes = self._summarize_ui_nodes(xml_text)
+        nodes, truncated = self._summarize_ui_nodes(xml_text)
         return {
             "serial": self.serial,
             "path": str(path),
             "dump_output": (dump.stdout or dump.stderr or "").strip(),
             "nodes": nodes,
             "node_count": len(nodes),
+            "truncated": truncated,
             "adb": ["shell", "uiautomator", "dump", remote_path],
         }
 
@@ -325,19 +335,7 @@ class AndroidComputer:
         return self._completed("keyevent", completed.returncode, {"key": key, "keyevent": key_name})
 
     def start_app(self, package: str) -> dict[str, Any]:
-        if not is_valid_package_name(package):
-            raise ValueError(f"Invalid package name: {package}")
-        completed = self.manager.adb(
-            "-s",
-            self.serial,
-            "shell",
-            "monkey",
-            "-p",
-            package,
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "1",
-        )
+        completed = self.manager.start_app(self.serial, package)
         return self._completed("start_app", completed.returncode, {"package": package})
 
     def wait(self, seconds: float = 1.0) -> dict[str, Any]:
@@ -371,14 +369,15 @@ class AndroidComputer:
         return ""
 
     @staticmethod
-    def _summarize_ui_nodes(xml_text: str) -> list[dict[str, str]]:
+    def _summarize_ui_nodes(xml_text: str, *, max_nodes: int = MAX_UI_NODES) -> tuple[list[dict[str, str]], bool]:
         if not xml_text:
-            return []
+            return [], False
         try:
             root = ET.fromstring(xml_text)
         except ET.ParseError:
-            return []
+            return [], False
         nodes: list[dict[str, str]] = []
+        truncated = False
         for node in root.iter("node"):
             attrs = {
                 "text": node.attrib.get("text", ""),
@@ -390,8 +389,11 @@ class AndroidComputer:
                 "enabled": node.attrib.get("enabled", ""),
             }
             if any(attrs.values()):
+                if len(nodes) >= max_nodes:
+                    truncated = True
+                    break
                 nodes.append(attrs)
-        return nodes
+        return nodes, truncated
 
     @staticmethod
     def _completed(action: str, returncode: int, details: dict[str, Any]) -> dict[str, Any]:
@@ -452,6 +454,7 @@ class AgentService:
                 "quick_launch",
                 "launch_app",
                 "launch_linux_lab",
+                "forward_port",
                 "start_mirror",
                 "android_session_start",
                 "android_screenshot",
@@ -639,6 +642,7 @@ class AgentService:
             extra=extra or [],
             quality_override=quality_override,
             detach=detach,
+            quiet=True,
         )
         payload = _jsonable_process_result(result)
         payload["output"] = output
@@ -658,6 +662,7 @@ class AgentService:
             extra=extra or [],
             quality_override=quality_override,
             detach=detach,
+            quiet=True,
         )
         payload = _jsonable_process_result(result)
         payload["output"] = output
@@ -688,14 +693,13 @@ class AgentService:
                 "confirm_hint": "Re-run with confirm=True after user confirmation",
             }
         if mode == "app_only":
-            computer = AndroidComputer(self.manager, serial, self.artifact_dir)
-            return computer.start_app(package)
+            return self._computer(serial).start_app(package)
         args = ["-s", serial, f"--start-app={package}", "--window-title", f"scrcpy - {serial} ({package})"]
         if mode == "virtual":
             args.append("--new-display")
             if flex_display:
                 args.append("--flex-display")
-        result = self.manager.scrcpy(args, detach=detach)
+        result = self.manager.scrcpy(args, detach=detach, quiet=True)
         return _jsonable_process_result(result)
 
     def launch_linux_lab(
@@ -725,12 +729,24 @@ class AgentService:
             "--window-title",
             f"scrcpy - {profile_or_serial} (Linux Lab)",
         ]
-        result = self.manager.scrcpy(args, detach=detach)
+        result = self.manager.scrcpy(args, detach=detach, quiet=True)
         payload = _jsonable_process_result(result)
         payload["serial"] = serial
         payload["package"] = package
         payload["args"] = args
         return payload
+
+    def forward_port(self, profile_or_serial: str, local_port: int, remote_port: int) -> dict[str, Any]:
+        """Forward a local TCP port to a remote port on the device via ADB."""
+        serial = self._resolve_serial(profile_or_serial)
+        success, message = self.manager.adb_forward(serial, int(local_port), int(remote_port))
+        return {
+            "success": success,
+            "serial": serial,
+            "local_port": int(local_port),
+            "remote_port": int(remote_port),
+            "message": message,
+        }
 
     def start_mirror(self, profile_or_serial: str, *, detach: bool = True) -> dict[str, Any]:
         try:
@@ -751,7 +767,7 @@ class AgentService:
             args = self.manager.build_scrcpy_args(
                 profile=profile, connection=device.serial, connection_type=device.kind
             )
-            return _jsonable_process_result(self.manager.scrcpy(args, detach=detach))
+            return _jsonable_process_result(self.manager.scrcpy(args, detach=detach, quiet=True))
         return self.launch_profile(profile_or_serial, detach=detach)
 
     def android_session_start(
@@ -770,7 +786,7 @@ class AgentService:
             allowed_packages=_normalize_allowed_packages(allowed_packages),
             observe_only=observe_only,
         )
-        session.current_package = AndroidComputer(self.manager, serial, self.artifact_dir).current_foreground_package()
+        session.current_package = self._computer(serial).current_foreground_package()
         self.sessions[session.session_id] = session
         self._log(session, "session_start", "completed", {"profile_or_serial": profile_or_serial})
         self._save_session(session)
@@ -778,9 +794,7 @@ class AgentService:
 
     def android_screenshot(self, session_id: str, *, include_base64: bool = False) -> dict[str, Any]:
         session = self._session(session_id)
-        result = AndroidComputer(self.manager, session.serial, self.artifact_dir).screenshot(
-            include_base64=include_base64
-        )
+        result = self._computer(session.serial).screenshot(include_base64=include_base64)
         session.last_screenshot = result["path"]
         self._log(session, "screenshot", "completed", {"path": result["path"]})
         self._save_session(session)
@@ -788,7 +802,7 @@ class AgentService:
 
     def android_dump_ui(self, session_id: str) -> dict[str, Any]:
         session = self._session(session_id)
-        result = AndroidComputer(self.manager, session.serial, self.artifact_dir).dump_ui()
+        result = self._computer(session.serial).dump_ui()
         session.last_ui_dump = result["path"]
         self._log(session, "dump_ui", "completed", {"path": result["path"], "node_count": result["node_count"]})
         self._save_session(session)
@@ -817,7 +831,7 @@ class AgentService:
 
     def android_wait(self, session_id: str, seconds: float = 1.0) -> dict[str, Any]:
         session = self._session(session_id)
-        result = AndroidComputer(self.manager, session.serial, self.artifact_dir).wait(seconds)
+        result = self._computer(session.serial).wait(seconds)
         self._log(session, "wait", "completed", {"seconds": seconds})
         self._save_session(session)
         return {"session": session.to_dict(), "result": result}
@@ -849,6 +863,9 @@ class AgentService:
         self._save_session(session)
         return {"session": session.to_dict(), "result": result}
 
+    def _computer(self, serial: str) -> AndroidComputer:
+        return AndroidComputer(self.manager, serial, self.artifact_dir)
+
     def _resolve_serial(self, profile_or_serial: str) -> str:
         try:
             profile = self.manager.get_profile(profile_or_serial)
@@ -870,7 +887,7 @@ class AgentService:
         return {"session": session.to_dict(), "result": result}
 
     def _execute_control(self, session: AndroidSession, action: str, params: dict[str, Any]) -> dict[str, Any]:
-        computer = AndroidComputer(self.manager, session.serial, self.artifact_dir)
+        computer = self._computer(session.serial)
         if action == "tap":
             result = computer.tap(int(params["x"]), int(params["y"]))
         elif action == "swipe":
@@ -996,7 +1013,7 @@ class AgentService:
             raise ValueError(f"Invalid session id: {session_id}") from exc
 
     def _refresh_current_package(self, session: AndroidSession) -> str:
-        current_package = AndroidComputer(self.manager, session.serial, self.artifact_dir).current_foreground_package()
+        current_package = self._computer(session.serial).current_foreground_package()
         session.current_package = current_package
         return current_package
 
@@ -1010,6 +1027,8 @@ class AgentService:
         session.action_log.append(
             AndroidActionLog(action=action, status=status, timestamp=time.time(), details=safe_details)
         )
+        if len(session.action_log) > MAX_ACTION_LOG_ENTRIES:
+            del session.action_log[:-MAX_ACTION_LOG_ENTRIES]
 
     @staticmethod
     def _call_quietly(func: Any, *args: Any, **kwargs: Any) -> tuple[Any, str]:

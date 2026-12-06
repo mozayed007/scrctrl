@@ -9,8 +9,12 @@ import {
 } from "@opentui/core";
 
 import {
+  LINUX_LAB_PACKAGE,
+  TERMUX_X11_PACKAGE,
+  buildCommand,
   connectWireless,
   discoverWireless,
+  formatBridgeError,
   getDevices,
   getDoctor,
   getProfiles,
@@ -20,10 +24,13 @@ import {
   launchProfile,
   quickLaunch,
   startMirror,
+  type BuildCommandResult,
   type ConnectedDevice,
   type DeviceProfile,
   type DiscoveredWirelessDevice,
 } from "./bridge.js";
+
+const AUTO_REFRESH_MS = 5_000;
 
 const COLORS = {
   bg: "#0f1117",
@@ -32,6 +39,7 @@ const COLORS = {
   accentDim: "#30363d",
   text: "#e6edf3",
   muted: "#8b949e",
+  hint: "#79c0ff",
   selectedBg: "#1f6feb",
   selectedText: "#ffffff",
   ok: "#3fb950",
@@ -75,16 +83,41 @@ function formatDiscoveredOption(device: DiscoveredWirelessDevice): SelectOption 
   };
 }
 
+function formatCommandPreview(profile: DeviceProfile, result: BuildCommandResult): string {
+  const connectionLabel = result.connection || "(auto-detect at launch)";
+  const lines = [
+    `Profile:     ${profile.nickname} (${result.profile})`,
+    `Connection:  ${connectionLabel} [${result.connection_type}]`,
+    "",
+    "Command:",
+    result.command_text,
+    "",
+    `Arguments (${result.args.length}):`,
+    ...result.args.map((arg) => `  ${arg}`),
+  ];
+  return lines.join("\n");
+}
+
+function getSelectedValue<T>(select: SelectRenderable): T | null {
+  const opt = select.getSelectedOption();
+  if (!opt || opt.value === null || opt.value === undefined) {
+    return null;
+  }
+  return opt.value as T;
+}
+
 async function main(): Promise<void> {
   const renderer = await createCliRenderer({
-    exitOnCtrlC: true,
+    exitOnCtrlC: false,
     targetFps: 30,
     backgroundColor: COLORS.bg,
   });
 
   let activePane: PaneId = "devices";
   let overlayOpen = false;
-  let busy = false;
+  let refreshInFlight = false;
+  let shuttingDown = false;
+  let hasSyncedOnce = false;
   let devices: ConnectedDevice[] = [];
   let profiles: DeviceProfile[] = [];
 
@@ -218,8 +251,8 @@ async function main(): Promise<void> {
   const keysText = new TextRenderable(renderer, {
     id: "keys",
     content:
-      "[Tab] Pane  [Enter] Launch  [T] Linux Lab  [R] Refresh  [F] Discover WiFi  [L] Quick  [D] Doctor  [H] Help  [Q] Quit",
-    fg: COLORS.muted,
+      "[Tab] Pane  [Enter] Launch  [T] Linux Lab  [X] Termux:X11  [C] Command  [F] WiFi  [L] Quick  [R] Sync  [D] Doctor  [H] Help  [Q] Quit",
+    fg: COLORS.hint,
   });
 
   footerBox.add(statusText);
@@ -327,18 +360,50 @@ async function main(): Promise<void> {
     overlaySelect.focus();
   }
 
-  async function refreshAll(): Promise<void> {
-    if (busy) {
+  let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  function shutdown(exitCode: number = 0): void {
+    if (shuttingDown) {
       return;
     }
-    busy = true;
-    setStatus("Refreshing devices and profiles...", COLORS.warn);
+    shuttingDown = true;
+    if (autoRefreshTimer !== null) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    try {
+      renderer.destroy();
+    } catch {
+      // Ignore renderer teardown errors during exit
+    }
+    process.exit(exitCode);
+  }
+
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
+
+  async function refreshAll(options: { silent?: boolean } = {}): Promise<void> {
+    const silent = options.silent ?? false;
+    if (refreshInFlight || shuttingDown) {
+      return;
+    }
+    refreshInFlight = true;
+    const prevDeviceCount = devices.length;
+    const prevDeviceSerial = getSelectedValue<ConnectedDevice>(devicesSelect)?.serial ?? null;
+    const prevProfileName = getSelectedValue<DeviceProfile>(profilesSelect)?.name ?? null;
+
+    if (!silent) {
+      setStatus("Refreshing devices and profiles...", COLORS.warn);
+    }
     try {
       const [nextDevices, nextProfiles, version] = await Promise.all([
         getDevices(),
         getProfiles(),
         getScrcpyVersion(),
       ]);
+      if (shuttingDown) {
+        return;
+      }
       devices = nextDevices;
       profiles = nextProfiles;
 
@@ -346,22 +411,116 @@ async function main(): Promise<void> {
       devicesSelect.options =
         devices.length > 0
           ? devices.map(formatDeviceOption)
-          : [{ name: "No devices connected", description: "Connect via USB or press [F] for WiFi discovery", value: null }];
+          : [
+              {
+                name: "No ADB devices connected",
+                description: "Plug in USB or press [F] to discover wireless devices (auto-sync 5s)",
+                value: null,
+              },
+            ];
+      if (prevDeviceSerial && devices.length > 0) {
+        const idx = devices.findIndex((d) => d.serial === prevDeviceSerial);
+        if (idx >= 0) {
+          devicesSelect.setSelectedIndex(idx);
+        }
+      }
 
       profilesBox.title = ` Saved Profiles (${profiles.length}) `;
       profilesSelect.options =
         profiles.length > 0
           ? profiles.map(formatProfileOption)
-          : [{ name: "No saved profiles", description: "Create one with scrcpy_cli.py", value: null }];
+          : [
+              {
+                name: "No saved profiles found",
+                description: "Run 'py scrcpy_cli.py --add-profile' to add one to config/devices.ini",
+                value: null,
+              },
+            ];
+      if (prevProfileName && profiles.length > 0) {
+        const idx = profiles.findIndex((p) => p.name === prevProfileName);
+        if (idx >= 0) {
+          profilesSelect.setSelectedIndex(idx);
+        }
+      }
 
-      metaText.content = `scrcpy ${version} · ${devices.length} device(s) · ${profiles.length} profile(s)`;
-      setStatus(`Synced (${devices.length} device(s), ${profiles.length} profile(s)).`, COLORS.ok);
+      metaText.content = `scrcpy ${version} · ${devices.length} device(s) · ${profiles.length} profile(s) · auto 5s`;
+      if (!silent || !hasSyncedOnce) {
+        setStatus(`Synced (${devices.length} device(s), ${profiles.length} profile(s)).`, COLORS.ok);
+      } else if (devices.length !== prevDeviceCount) {
+        setStatus(
+          `Auto-synced: ${devices.length} device(s) connected.`,
+          devices.length > 0 ? COLORS.ok : COLORS.muted,
+        );
+      }
+      hasSyncedOnce = true;
     } catch (err) {
-      setStatus(`Refresh failed: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+      setStatus(`Refresh failed: ${formatBridgeError(err)}`, COLORS.err);
     } finally {
-      busy = false;
-      applyFocus();
+      refreshInFlight = false;
+      if (!shuttingDown) {
+        applyFocus();
+      }
     }
+  }
+
+  function resolveLinuxTarget(): string | null {
+    return activePane === "devices"
+      ? (getSelectedValue<ConnectedDevice>(devicesSelect)?.serial ?? null)
+      : (getSelectedValue<DeviceProfile>(profilesSelect)?.name ?? null);
+  }
+
+  function handleLaunchLinux(label: string, pkg: string): void {
+    const target = resolveLinuxTarget();
+    if (!target) {
+      setStatus(`Select a device or profile first to launch ${label}.`, COLORS.warn);
+      return;
+    }
+    setStatus(`Launching ${label} on ${target}...`, COLORS.warn);
+    void launchLinuxLab(target, pkg)
+      .then((res) => {
+        setStatus(
+          res.pid ? `${label} started on ${target} (pid ${res.pid}).` : `${label}: ${res.status}.`,
+          COLORS.ok,
+        );
+      })
+      .catch((err) => {
+        setStatus(`${label} error: ${formatBridgeError(err)}`, COLORS.err);
+      });
+  }
+
+  function resolvePreviewProfile(): DeviceProfile | null {
+    if (activePane === "profiles") {
+      return getSelectedValue<DeviceProfile>(profilesSelect);
+    }
+    const selectedDevice = getSelectedValue<ConnectedDevice>(devicesSelect);
+    if (selectedDevice) {
+      const matched = profiles.find(
+        (p) =>
+          (p.serial && p.serial === selectedDevice.serial) ||
+          (selectedDevice.nickname && p.nickname === selectedDevice.nickname),
+      );
+      if (matched) {
+        return matched;
+      }
+    }
+    return null;
+  }
+
+  function handlePreviewCommand(): void {
+    const profile = resolvePreviewProfile();
+    if (!profile) {
+      setStatus("Switch to Saved Profiles [Tab] and select a profile to preview its command.", COLORS.warn);
+      return;
+    }
+    setStatus(`Building scrcpy command for '${profile.name}'...`, COLORS.warn);
+    void buildCommand(profile.name)
+      .then((res) => {
+        openTextOverlay(`scrcpy Command: ${profile.nickname}`, formatCommandPreview(profile, res));
+        setStatus(`Previewing command for '${profile.nickname}' (${res.args.length} args).`, COLORS.ok);
+      })
+      .catch((err) => {
+        setStatus(`Command preview error: ${formatBridgeError(err)}`, COLORS.err);
+      });
   }
 
   async function handleLaunchDevice(device: ConnectedDevice | null): Promise<void> {
@@ -377,7 +536,7 @@ async function main(): Promise<void> {
         COLORS.ok,
       );
     } catch (err) {
-      setStatus(`Launch error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+      setStatus(`Launch error: ${formatBridgeError(err)}`, COLORS.err);
     }
   }
 
@@ -394,7 +553,7 @@ async function main(): Promise<void> {
         COLORS.ok,
       );
     } catch (err) {
-      setStatus(`Launch error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+      setStatus(`Launch error: ${formatBridgeError(err)}`, COLORS.err);
     }
   }
 
@@ -423,18 +582,22 @@ async function main(): Promise<void> {
         return refreshAll();
       })
       .catch((err) => {
-        setStatus(`Connect error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+        setStatus(`Connect error: ${formatBridgeError(err)}`, COLORS.err);
       });
   });
 
   renderer.keyInput.on("keypress", (key: KeyEvent) => {
+    if (key.ctrl && key.name === "c") {
+      shutdown(0);
+      return;
+    }
     if (key.name === "escape" && overlayOpen) {
       closeOverlay();
       return;
     }
     if (key.name === "q" && !overlayOpen) {
-      renderer.destroy();
-      process.exit(0);
+      shutdown(0);
+      return;
     }
     if (overlayOpen) {
       return;
@@ -455,7 +618,7 @@ async function main(): Promise<void> {
           setStatus(res.pid ? `Quick launch started (pid ${res.pid}).` : `Quick launch: ${res.status}.`, COLORS.ok);
         })
         .catch((err) => {
-          setStatus(`Quick launch failed: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+          setStatus(`Quick launch failed: ${formatBridgeError(err)}`, COLORS.err);
         });
       return;
     }
@@ -470,7 +633,7 @@ async function main(): Promise<void> {
           openDiscoverOverlay(found);
         })
         .catch((err) => {
-          setStatus(`Discovery error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+          setStatus(`Discovery error: ${formatBridgeError(err)}`, COLORS.err);
         });
       return;
     }
@@ -478,35 +641,25 @@ async function main(): Promise<void> {
       setStatus("Running agent doctor...", COLORS.warn);
       void getDoctor()
         .then((doc) => {
-          const lines = doc.checks.map((c) => `${c.ok ? "[OK]" : "[FAIL]"} ${c.name}${c.error ? ` — ${c.error}` : ""}`);
+          const lines = doc.checks.map((c) => `${c.ok ? "[OK]" : "[FAIL]"} ${c.name}${c.error ? ` - ${c.error}` : ""}`);
           openTextOverlay(`Doctor (${doc.ok ? "ALL OK" : "ISSUES"})`, lines.join("\n"));
           setStatus(`Doctor finished (${doc.ok ? "ok" : "issues"}).`, doc.ok ? COLORS.ok : COLORS.warn);
         })
         .catch((err) => {
-          setStatus(`Doctor error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+          setStatus(`Doctor error: ${formatBridgeError(err)}`, COLORS.err);
         });
       return;
     }
     if (key.name === "t") {
-      const target =
-        activePane === "devices"
-          ? ((devicesSelect.getSelectedOption()?.value as ConnectedDevice | null)?.serial ?? null)
-          : ((profilesSelect.getSelectedOption()?.value as DeviceProfile | null)?.name ?? null);
-      if (!target) {
-        setStatus("Select a device or profile first to launch Linux Lab.", COLORS.warn);
-        return;
-      }
-      setStatus(`Launching Linux Lab on ${target}...`, COLORS.warn);
-      void launchLinuxLab(target)
-        .then((res) => {
-          setStatus(
-            res.pid ? `Linux Lab started on ${target} (pid ${res.pid}).` : `Linux Lab: ${res.status}.`,
-            COLORS.ok,
-          );
-        })
-        .catch((err) => {
-          setStatus(`Linux Lab error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
-        });
+      handleLaunchLinux("Linux Lab", LINUX_LAB_PACKAGE);
+      return;
+    }
+    if (key.name === "x") {
+      handleLaunchLinux("Termux:X11", TERMUX_X11_PACKAGE);
+      return;
+    }
+    if (key.name === "c") {
+      handlePreviewCommand();
       return;
     }
     if (key.name === "h") {
@@ -516,13 +669,19 @@ async function main(): Promise<void> {
           openTextOverlay("scrcpy Keyboard Shortcuts", lines.join("\n"));
         })
         .catch((err) => {
-          setStatus(`Shortcuts error: ${err instanceof Error ? err.message : String(err)}`, COLORS.err);
+          setStatus(`Shortcuts error: ${formatBridgeError(err)}`, COLORS.err);
         });
     }
   });
 
   applyFocus();
   await refreshAll();
+
+  autoRefreshTimer = setInterval(() => {
+    if (!overlayOpen && !refreshInFlight && !shuttingDown) {
+      void refreshAll({ silent: true });
+    }
+  }, AUTO_REFRESH_MS);
 }
 
 main().catch((err) => {

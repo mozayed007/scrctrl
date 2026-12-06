@@ -36,6 +36,18 @@ except ImportError:
 
 if TEXTUAL_AVAILABLE:
 
+    def _selected_row_index(table: DataTable, count: int) -> int | None:
+        """Return the selected row index if it is within [0, count), else None."""
+        row = table.cursor_row
+        if row is None or not (0 <= row < count):
+            return None
+        return row
+
+    def _select_str(widget: Select) -> str:
+        """Return a Select widget's string value, or '' when blank."""
+        value = widget.value
+        return "" if value == Select.BLANK else str(value)
+
     class MessageScreen(ModalScreen[None]):
         """Modal screen to display a message with an OK button."""
 
@@ -172,7 +184,7 @@ if TEXTUAL_AVAILABLE:
                             result[field.name] = "no" if field.bool_style == "negative" else ""
                     elif field.type == "choice":
                         choice_widget = self.query_one(f"#{field.name}", Select)
-                        result[field.name] = "" if choice_widget.value == Select.BLANK else str(choice_widget.value)
+                        result[field.name] = _select_str(choice_widget)
                     else:
                         text_widget = self.query_one(f"#{field.name}", Input)
                         result[field.name] = text_widget.value.strip()
@@ -230,7 +242,11 @@ if TEXTUAL_AVAILABLE:
                     "  MOD + q     Quit scrcpy\n"
                     "  MOD + i     FPS counter\n"
                     "  MOD + z     Pause display\n"
-                    "  MOD + Shift+z  Unpause\n",
+                    "  MOD + Shift+z  Unpause\n\n"
+                    "Linux Lab ([T]):\n"
+                    "  Launches Android Linux Terminal (AVF) in a resizable 1920x1080/160\n"
+                    "  virtual display with UHID keyboard/mouse and MOD = Right Ctrl (rctrl)\n"
+                    "  so Left Alt / Super pass through cleanly to the Linux VM.\n",
                     classes="dialog-body",
                 )
             with Horizontal(classes="dialog-buttons"):
@@ -273,13 +289,13 @@ if TEXTUAL_AVAILABLE:
                 self.dismiss(None)
             elif event.button.id == "launch":
                 extra: list[str] = []
-                q_val = self.query_one("#override_quality", Select).value
-                quality_override = None if q_val in (Select.BLANK, "") else str(q_val)
-                vc_val = self.query_one("#override_video_codec", Select).value
-                if vc_val not in (Select.BLANK, ""):
+                q_val = _select_str(self.query_one("#override_quality", Select))
+                quality_override = q_val or None
+                vc_val = _select_str(self.query_one("#override_video_codec", Select))
+                if vc_val:
                     extra.append(f"--video-codec={vc_val}")
-                ac_val = self.query_one("#override_audio_codec", Select).value
-                if ac_val not in (Select.BLANK, ""):
+                ac_val = _select_str(self.query_one("#override_audio_codec", Select))
+                if ac_val:
                     extra.append(f"--audio-codec={ac_val}")
                 if self.query_one("#fullscreen", Checkbox).value:
                     extra.append("--fullscreen")
@@ -331,8 +347,7 @@ if TEXTUAL_AVAILABLE:
                 self.dismiss(None)
             elif event.button.id == "launch":
                 args: list[str] = ["--video-source=camera"]
-                facing_val = self.query_one("#camera_facing", Select).value
-                facing = "" if facing_val == Select.BLANK else str(facing_val)
+                facing = _select_str(self.query_one("#camera_facing", Select))
                 if facing:
                     args.append(f"--camera-facing={facing}")
                 else:
@@ -342,10 +357,10 @@ if TEXTUAL_AVAILABLE:
                         return
                     args.append(f"--camera-id={camera_id}")
                 aspect_map = {"1": "16:9", "2": "4:3", "3": "1:1"}
-                aspect_val = str(self.query_one("#aspect", Select).value)
+                aspect_val = _select_str(self.query_one("#aspect", Select))
                 if aspect_val in aspect_map:
                     args.append(f"--camera-ar={aspect_map[aspect_val]}")
-                quality_val = str(self.query_one("#quality", Select).value)
+                quality_val = _select_str(self.query_one("#quality", Select))
                 quality_map = {"1": "camera_low", "2": "camera_balanced", "3": "camera_high"}
                 preset = quality_map.get(quality_val, "camera_balanced")
                 fps = self.query_one("#camera_fps", Input).value.strip()
@@ -395,8 +410,8 @@ if TEXTUAL_AVAILABLE:
                 self.dismiss(None)
             elif event.button.id == "select":
                 table = self.query_one("#device-select-table", DataTable)
-                row = table.cursor_row
-                if row is None or not (0 <= row < len(self.devices)):
+                row = _selected_row_index(table, len(self.devices))
+                if row is None:
                     self.app.notify("Select a device.", severity="error")
                     return
                 self.dismiss(self.devices[row])
@@ -439,7 +454,7 @@ if TEXTUAL_AVAILABLE:
                 if not is_valid_package_name(package):
                     self.app.notify("Package name must look like com.example.app.", severity="error")
                     return
-                mode_val = str(self.query_one("#mode", Select).value)
+                mode_val = _select_str(self.query_one("#mode", Select)) or "1"
                 if mode_val == "3":
                     self.dismiss(["__ADB_START_APP__", package])
                     return
@@ -495,8 +510,8 @@ if TEXTUAL_AVAILABLE:
                 self.dismiss(None)
             elif event.button.id == "connect":
                 table = self.query_one("#discover-table", DataTable)
-                row = table.cursor_row
-                if row is None or not (0 <= row < len(self.items)):
+                row = _selected_row_index(table, len(self.items))
+                if row is None:
                     self.app.notify("Select a device to connect.", severity="error")
                     return
                 name, ipport, _source, service_type = self.items[row]
@@ -550,17 +565,17 @@ if TEXTUAL_AVAILABLE:
                 self.app.push_screen(ProfileEditScreen(), self._on_profile_saved)
             elif bid == "edit":
                 table = self.query_one("#profile-table", DataTable)
-                row = table.cursor_row
                 profiles = self.manager.list_profiles()
-                if row is None or not (0 <= row < len(profiles)):
+                row = _selected_row_index(table, len(profiles))
+                if row is None:
                     self.app.notify("Select a profile to edit.", severity="error")
                     return
                 self.app.push_screen(ProfileEditScreen(profiles[row]), self._on_profile_saved)
             elif bid == "delete":
                 table = self.query_one("#profile-table", DataTable)
-                row = table.cursor_row
                 profiles = self.manager.list_profiles()
-                if row is None or not (0 <= row < len(profiles)):
+                row = _selected_row_index(table, len(profiles))
+                if row is None:
                     self.app.notify("Select a profile to delete.", severity="error")
                     return
                 target = profiles[row]

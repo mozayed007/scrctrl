@@ -212,12 +212,25 @@ SHORTCUTS: tuple[ScrcpyShortcut, ...] = (
 
 
 OPTIONS: tuple[ScrcpyOption, ...] = (
+    ScrcpyOption("--serial", "string", "connection", "Select target ADB device serial.", ("--serial=USB123",)),
+    ScrcpyOption(
+        "--video-source", "choice:display|camera", "video", "Select video capture source.", ("--video-source=camera",)
+    ),
     ScrcpyOption("--video-codec", "choice:h264|h265|av1", "video", "Select video codec.", ("--video-codec=h265",)),
     ScrcpyOption("--max-size", "integer", "video", "Limit the maximum video dimension.", ("--max-size=1920",)),
     ScrcpyOption("--max-fps", "integer", "video", "Limit display capture frame rate.", ("--max-fps=60",)),
     ScrcpyOption("--video-bit-rate", "bitrate", "video", "Set video bitrate.", ("--video-bit-rate=16M",)),
+    ScrcpyOption("--video-buffer", "integer", "video", "Add video buffering delay in ms.", ("--video-buffer=20",)),
     ScrcpyOption("--audio-source", "choice", "audio", "Select audio capture source.", ("--audio-source=playback",)),
     ScrcpyOption("--audio-codec", "choice:opus|aac|flac|raw", "audio", "Select audio codec.", ("--audio-codec=opus",)),
+    ScrcpyOption("--audio-buffer", "integer", "audio", "Set target audio buffer delay in ms.", ("--audio-buffer=30",)),
+    ScrcpyOption(
+        "--audio-output-buffer",
+        "integer",
+        "audio",
+        "Set SDL audio output buffer size in ms.",
+        ("--audio-output-buffer=10",),
+    ),
     ScrcpyOption("--no-audio", "bool", "audio", "Disable audio forwarding.", ("--no-audio",)),
     ScrcpyOption(
         "--record",
@@ -243,6 +256,13 @@ OPTIONS: tuple[ScrcpyOption, ...] = (
         "virtual_display",
         "Resize virtual display to match the scrcpy window.",
         ("--flex-display",),
+    ),
+    ScrcpyOption(
+        "--no-vd-system-decorations",
+        "bool",
+        "virtual_display",
+        "Disable system decorations on the virtual display.",
+        ("--no-vd-system-decorations",),
     ),
     ScrcpyOption(
         "--start-app",
@@ -272,10 +292,60 @@ OPTIONS: tuple[ScrcpyOption, ...] = (
         "Control-only mode; may capture keyboard/mouse.",
     ),
     ScrcpyOption("--no-control", "bool", "safety", "Mirror read-only without sending controls.", ("--no-control",)),
+    ScrcpyOption("--window-title", "string", "window", "Set custom scrcpy window title.", ("--window-title=Phone",)),
     ScrcpyOption("--no-window", "bool", "window", "Disable scrcpy window.", ("--no-window",)),
     ScrcpyOption("--fullscreen", "bool", "window", "Start in fullscreen.", ("--fullscreen",)),
     ScrcpyOption(
         "--always-on-top", "bool", "window", "Keep the scrcpy window above other windows.", ("--always-on-top",)
+    ),
+    ScrcpyOption(
+        "--no-window-aspect-ratio-lock",
+        "bool",
+        "window",
+        "Allow resizing the window without locking aspect ratio.",
+        ("--no-window-aspect-ratio-lock",),
+    ),
+    ScrcpyOption(
+        "--render-fit",
+        "choice:auto|stretch|crop|letterbox",
+        "display",
+        "Control how video fits inside the window.",
+        ("--render-fit=letterbox",),
+    ),
+    ScrcpyOption(
+        "--orientation",
+        "choice:0|90|180|270|flip0|flip90|flip180|flip270",
+        "display",
+        "Set display rotation and flip orientation.",
+        ("--orientation=90",),
+    ),
+    ScrcpyOption(
+        "--background-color",
+        "color",
+        "window",
+        "Set window background color in hex.",
+        ("--background-color=#234567",),
+    ),
+    ScrcpyOption(
+        "--disable-screensaver",
+        "bool",
+        "window",
+        "Disable host screensaver while scrcpy is running.",
+        ("--disable-screensaver",),
+    ),
+    ScrcpyOption(
+        "--keep-active",
+        "bool",
+        "device",
+        "Keep the device active while mirroring.",
+        ("--keep-active",),
+    ),
+    ScrcpyOption(
+        "--power-off-on-close",
+        "bool",
+        "device",
+        "Turn the device screen off when closing scrcpy.",
+        ("--power-off-on-close",),
     ),
     ScrcpyOption(
         "--turn-screen-off",
@@ -305,9 +375,11 @@ OPTIONS: tuple[ScrcpyOption, ...] = (
     ScrcpyOption(
         "--camera-size", "WIDTHxHEIGHT", "camera", "Select explicit camera size.", ("--camera-size=1920x1080",)
     ),
+    ScrcpyOption("--camera-ar", "ratio", "camera", "Select camera aspect ratio.", ("--camera-ar=16:9",)),
     ScrcpyOption("--camera-fps", "integer", "camera", "Set camera capture frame rate.", ("--camera-fps=30",)),
     ScrcpyOption("--camera-torch", "bool", "camera", "Enable torch when camera starts.", ("--camera-torch",)),
     ScrcpyOption("--camera-zoom", "float", "camera", "Set camera zoom initial value.", ("--camera-zoom=2.0",)),
+    ScrcpyOption("--print-fps", "bool", "diagnostics", "Start FPS counter in logs.", ("--print-fps",)),
     ScrcpyOption("--list-apps", "bool", "diagnostics", "List installed Android apps.", ("--list-apps",)),
     ScrcpyOption("--list-cameras", "bool", "diagnostics", "List device cameras.", ("--list-cameras",)),
     ScrcpyOption(
@@ -404,7 +476,12 @@ RECIPES: tuple[ScrcpyRecipe, ...] = (
 _VERSION_RE = re.compile(r"scrcpy\s+([^\s]+)")
 _HELP_OPTION_RE = re.compile(r"(?<![\w-])(--[a-z0-9][a-z0-9-]*)(?:[=\s,\[]|$)", flags=re.IGNORECASE)
 _KNOWN_OPTION_FLAGS: frozenset[str] = frozenset(option.flag for option in OPTIONS)
+_BOOL_OPTION_FLAGS: frozenset[str] = frozenset(option.flag for option in OPTIONS if option.value_type == "bool")
+_REQUIRED_VALUE_OPTION_FLAGS: frozenset[str] = frozenset(
+    option.flag for option in OPTIONS if option.value_type != "bool" and not option.value_type.startswith("optional:")
+)
 _KNOWN_SHORT_FLAGS: frozenset[str] = frozenset({"-K", "-M", "-G", "-d", "-e", "-f", "-n", "-N", "-S", "-t", "-x"})
+_SHORT_VALUE_FLAGS: frozenset[str] = frozenset({"-s", "-b", "-m", "-r", "-p"})
 _RECIPES_BY_NAME: dict[str, ScrcpyRecipe] = {item.name: item for item in RECIPES}
 
 
@@ -487,16 +564,46 @@ def recommend_recipe(
 def validate_scrcpy_args(args: Sequence[str], *, known_options: set[str] | None = None) -> dict[str, Any]:
     allowed_options = _KNOWN_OPTION_FLAGS if known_options is None else known_options
     errors: list[str] = []
-    for arg in args:
+    arg_list = list(args)
+    i = 0
+    while i < len(arg_list):
+        arg = arg_list[i]
         if not arg:
             errors.append("Empty argument is not allowed")
+            i += 1
             continue
         if arg.startswith("--"):
-            flag = arg.split("=", 1)[0]
+            if "=" in arg:
+                flag = arg.split("=", 1)[0]
+                if flag not in allowed_options:
+                    errors.append(f"Unknown scrcpy option: {flag}")
+                i += 1
+                continue
+            flag = arg
             if flag not in allowed_options:
                 errors.append(f"Unknown scrcpy option: {flag}")
+                i += 1
+                continue
+            if flag not in _BOOL_OPTION_FLAGS:
+                next_arg = arg_list[i + 1] if i + 1 < len(arg_list) else None
+                if next_arg is not None and next_arg and not next_arg.startswith("-"):
+                    i += 2
+                    continue
+                if flag in _REQUIRED_VALUE_OPTION_FLAGS:
+                    errors.append(f"Option {flag} requires a value")
+            i += 1
+            continue
+        if arg in _SHORT_VALUE_FLAGS:
+            next_arg = arg_list[i + 1] if i + 1 < len(arg_list) else None
+            if next_arg is not None and next_arg and not next_arg.startswith("-"):
+                i += 2
+                continue
+            errors.append(f"Option {arg} requires a value")
+            i += 1
             continue
         if arg in _KNOWN_SHORT_FLAGS:
+            i += 1
             continue
         errors.append(f"Malformed or unsupported scrcpy arg: {arg}")
-    return {"ok": not errors, "args": list(args), "errors": errors}
+        i += 1
+    return {"ok": not errors, "args": arg_list, "errors": errors}

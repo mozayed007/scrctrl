@@ -130,6 +130,17 @@ TOOLS: dict[str, dict[str, Any]] = {
             ["profile_or_serial"],
         ),
     },
+    "forward_port": {
+        "description": "Forward a local TCP port to a remote port on the Android device (e.g. for SSH into Linux Lab).",
+        "inputSchema": _schema(
+            {
+                "profile_or_serial": {"type": "string"},
+                "local_port": {"type": "integer"},
+                "remote_port": {"type": "integer"},
+            },
+            ["profile_or_serial", "local_port", "remote_port"],
+        ),
+    },
     "start_mirror": {
         "description": "Start mirroring a profile or connected serial.",
         "inputSchema": _schema(
@@ -284,6 +295,7 @@ class ScrcpyMcpServer:
             "quick_launch": self.service.quick_launch,
             "launch_app": self.service.launch_app,
             "launch_linux_lab": self.service.launch_linux_lab,
+            "forward_port": self.service.forward_port,
             "start_mirror": self.service.start_mirror,
             "android_session_start": self.service.android_session_start,
             "android_screenshot": self.service.android_screenshot,

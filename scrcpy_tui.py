@@ -614,19 +614,7 @@ try:
         async def _do_quickapp_launch(self, result: list[str], selected: Device) -> None:
             if result and result[0] == "__ADB_START_APP__":
                 package_name = result[1]
-                completed = await _to_thread(
-                    lambda: self.manager.adb(
-                        "-s",
-                        selected.serial,
-                        "shell",
-                        "monkey",
-                        "-p",
-                        package_name,
-                        "-c",
-                        "android.intent.category.LAUNCHER",
-                        "1",
-                    )
-                )
+                completed = await _to_thread(self.manager.start_app, selected.serial, package_name)
                 output = (completed.stdout or completed.stderr or "").strip()
                 if completed.returncode == 0:
                     self.app.notify(f"Launched {package_name}")
@@ -749,9 +737,10 @@ try:
             margin-top: 1;
             margin-bottom: 1;
         }
-        #profile-edit-scroll {
+        #profile-edit-scroll,
+        #help-scroll {
             height: 1fr;
-            max-height: 70%;
+            max-height: 75%;
         }
         """
 

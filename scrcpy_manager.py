@@ -807,6 +807,7 @@ class ScrcpyManager:
         args: Sequence[str],
         check: bool = False,
         detach: bool = False,
+        quiet: bool = False,
     ) -> int | subprocess.Popen:
         """Run scrcpy with given arguments.
 
@@ -814,6 +815,7 @@ class ScrcpyManager:
             args: Scrcpy command line arguments
             check: If True, raise CalledProcessError on non-zero exit
             detach: If True, launch in background via Popen and return process handle
+            quiet: If True and detach is True, suppress child stdout/stderr (prevents MCP stdout corruption)
 
         Returns:
             Scrcpy process exit code (blocking) or Popen handle (detached)
@@ -822,9 +824,45 @@ class ScrcpyManager:
             raise FileNotFoundError(f"Missing required binary: {SCRCPY_EXE}. Run 'scrctrl update' first.")
         cmd = [str(SCRCPY_EXE), *args]
         if detach:
+            if quiet:
+                return subprocess.Popen(
+                    cmd,
+                    cwd=ROOT,
+                    env=self.env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             return subprocess.Popen(cmd, cwd=ROOT, env=self.env)
         completed = subprocess.run(cmd, cwd=ROOT, env=self.env, check=check)
         return completed.returncode
+
+    def start_app(self, serial: str, package: str) -> subprocess.CompletedProcess[str]:
+        """Launch an Android app on a device via ADB monkey launcher intent."""
+        if not is_valid_package_name(package):
+            raise ValueError(f"Invalid package name: {package}")
+        return self.adb(
+            "-s",
+            serial,
+            "shell",
+            "monkey",
+            "-p",
+            package,
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        )
+
+    def adb_forward(self, serial: str, local_port: int, remote_port: int) -> tuple[bool, str]:
+        """Forward a local TCP port to a remote TCP port on a device via ADB."""
+        if isinstance(local_port, bool) or not (1 <= int(local_port) <= 65535):
+            raise ValueError(f"Invalid local port: {local_port} (expected 1-65535)")
+        if isinstance(remote_port, bool) or not (1 <= int(remote_port) <= 65535):
+            raise ValueError(f"Invalid remote port: {remote_port} (expected 1-65535)")
+        completed = self.adb("-s", serial, "forward", f"tcp:{int(local_port)}", f"tcp:{int(remote_port)}")
+        output = "\n".join(part for part in [completed.stdout, completed.stderr] if part).strip()
+        if completed.returncode == 0:
+            return True, output or f"Forwarded tcp:{int(local_port)} -> tcp:{int(remote_port)}"
+        return False, output or f"adb forward failed (exit {completed.returncode})"
 
     def adb_shell(self, serial: str, shell_command: Sequence[str]) -> str:
         """Execute a shell command on a device via ADB.
@@ -1214,6 +1252,7 @@ class ScrcpyManager:
         mode_override: str | None = None,
         quality_override: str | None = None,
         detach: bool = False,
+        quiet: bool = False,
     ) -> int | subprocess.Popen:
         """Launch scrcpy for a saved profile."""
         profile = self.get_profile(profile_name)
@@ -1255,7 +1294,7 @@ class ScrcpyManager:
                     else:
                         print(f"{field.label}: {value}")
             print(f"Command:    {quote_command([str(SCRCPY_EXE), *args])}\n")
-        return self.scrcpy(args, detach=detach)
+        return self.scrcpy(args, detach=detach, quiet=quiet)
 
     def quick_launch(
         self,
@@ -1263,12 +1302,14 @@ class ScrcpyManager:
         extra: Iterable[str] = (),
         quality_override: str | None = None,
         detach: bool = False,
+        quiet: bool = False,
     ) -> int | subprocess.Popen:
         """Quick launch a profile or the last used device.
 
         Args:
             profile_name: Optional profile name to launch. If None, launches last used device.
             detach: If True, launch in background without blocking
+            quiet: If True and detach is True, suppress child stdout/stderr
 
         Returns:
             Scrcpy process exit code (blocking) or Popen handle (detached)
@@ -1282,6 +1323,7 @@ class ScrcpyManager:
                 extra=extra,
                 quality_override=quality_override,
                 detach=detach,
+                quiet=quiet,
             )
 
         parser = self.get_last_used()
@@ -1304,6 +1346,7 @@ class ScrcpyManager:
             extra=extra,
             quality_override=quality_override,
             detach=detach,
+            quiet=quiet,
         )
 
     def detect_devices(self) -> int:
