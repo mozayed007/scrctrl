@@ -13,8 +13,10 @@ from scrcpy_manager import (
     DEFAULT_ADB_PORT,
     DEFAULT_MODE,
     DEFAULT_QUALITY,
+    PROFILE_FIELDS,
     ScrcpyManager,
     clear_screen,
+    is_profile_bool_yes,
     is_valid_camera_id,
     is_valid_ipv4,
     is_valid_package_name,
@@ -346,16 +348,17 @@ class LegacyMenu(ScrcpyManager):
 
     def _prompt_profile_fields(self, current: dict[str, str] | None = None) -> dict[str, str]:
         """Prompt for all profile fields, optionally prefilled from current profile."""
-        from scrcpy_manager import PROFILE_FIELDS, is_profile_bool_yes
-
         defaults = current or {}
         fields: dict[str, str] = {}
         for field in PROFILE_FIELDS:
             if field.type == "bool":
                 bool_default = is_profile_bool_yes(defaults.get(field.name, field.default))
-                fields[field.name] = "yes" if prompt_yes_no(field.label, default=bool_default) else ""
+                if prompt_yes_no(field.label, default=bool_default):
+                    fields[field.name] = "yes"
+                else:
+                    fields[field.name] = "no" if field.bool_style == "negative" else ""
             elif field.type == "choice":
-                choice_default = defaults.get(field.name, "")
+                choice_default = defaults.get(field.name, field.default)
                 choices_str = "/".join(field.choices)
                 fields[field.name] = prompt(f"{field.label} ({choices_str}, leave empty)", choice_default)
             else:
@@ -381,8 +384,6 @@ class LegacyMenu(ScrcpyManager):
 
                 if choice == "l":
                     clear_screen()
-                    from scrcpy_manager import PROFILE_FIELDS
-
                     profiles = self.list_profiles()
                     if not profiles:
                         print("No saved profiles.")

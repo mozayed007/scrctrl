@@ -58,6 +58,8 @@ Expected:
 ```powershell
 python scrcpy_cli.py agent session-start MainPhone "Open Settings and inspect one screen" --allowed-package com.android.settings --json
 python scrcpy_cli.py agent start-app <session_id> com.android.settings --json
+# com.android.settings is in RISKY_PACKAGES, so approve the returned approval_id:
+python scrcpy_cli.py agent approve <session_id> <approval_id> --json
 python scrcpy_cli.py agent wait <session_id> 1 --json
 python scrcpy_cli.py agent screenshot <session_id> --json
 ```

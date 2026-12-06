@@ -536,6 +536,148 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("MOD+q", flattened)
         self.assertTrue(tool_payload["ok"])
 
+    def test_mcp_handle_rejects_non_dict_and_ignores_notifications(self) -> None:
+        server = ScrcpyMcpServer(AgentService(FakeManager()))
+
+        invalid = server.handle(["not", "a", "dict"])
+        notif = server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled"})
+
+        self.assertEqual(invalid["error"]["code"], -32600)  # type: ignore[index]
+        self.assertIsNone(notif)
+
+    def test_mcp_error_does_not_leak_traceback(self) -> None:
+        server = ScrcpyMcpServer(AgentService(FakeManager()))
+
+        response = server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "resources/read",
+                "params": {"uri": "scrctrl://profiles/DoesNotExist"},
+            }
+        )
+
+        self.assertIn("error", response)  # type: ignore[operator]
+        self.assertNotIn("data", response["error"])  # type: ignore[index]
+
+
+class HardeningRegressionTests(unittest.TestCase):
+    def test_type_text_escapes_shell_metachars_and_rejects_newlines(self) -> None:
+        manager = FakeManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            computer = AndroidComputer(manager, "USB123", Path(tmp))
+            result = computer.type_text("a; $(id)")
+            self.assertEqual(result["adb_text"], r"a\;%s\$\(id\)")
+            with self.assertRaises(ValueError):
+                computer.type_text("line1\nline2")
+
+    def test_keyevent_rejects_shell_injection(self) -> None:
+        manager = FakeManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            computer = AndroidComputer(manager, "USB123", Path(tmp))
+            with self.assertRaises(ValueError):
+                computer.keyevent("KEYCODE_HOME; pm uninstall com.example.app")
+
+    def test_wireless_serial_artifact_filenames_are_sanitized(self) -> None:
+        manager = FakeManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            computer = AndroidComputer(manager, "192.168.1.31:5555", Path(tmp))
+            shot = computer.screenshot()
+            ui = computer.dump_ui()
+            shot_path = Path(shot["path"])
+            ui_path = Path(ui["path"])
+            self.assertEqual(shot_path.parent, Path(tmp))
+            self.assertEqual(ui_path.parent, Path(tmp))
+            self.assertNotIn(":", shot_path.name)
+            self.assertNotIn(":", ui_path.name)
+
+    def test_current_foreground_package_prefers_focused_window_over_systemui(self) -> None:
+        manager = FakeManager()
+        manager.shell_outputs = [
+            "Window #0 com.android.systemui/StatusBar\nmCurrentFocus=Window{u0 com.example.app/.MainActivity}"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            computer = AndroidComputer(manager, "USB123", Path(tmp))
+            self.assertEqual(computer.current_foreground_package(), "com.example.app")
+
+    def test_wait_clamps_negative_seconds(self) -> None:
+        manager = FakeManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            computer = AndroidComputer(manager, "USB123", Path(tmp))
+            result = computer.wait(-2.5)
+            self.assertEqual(result["seconds"], 0.0)
+
+    def test_top_level_risky_actions_require_confirmation(self) -> None:
+        manager = FakeManager()
+        service = AgentService(manager)
+
+        with self.assertRaises(ValueError):
+            service.pair_wireless("not-an-ip", "123456")
+        with self.assertRaises(ValueError):
+            service.pair_wireless("192.168.1.31:37119", "abc")
+
+        pair_gate = service.pair_wireless("192.168.1.31:37119", "123456")
+        shutdown_gate = service.shutdown_adb()
+        risky_launch_gate = service.launch_app("USB123", "com.android.settings", mode="app_only")
+
+        self.assertEqual(pair_gate["status"], "approval_required")
+        self.assertEqual(shutdown_gate["status"], "approval_required")
+        self.assertEqual(risky_launch_gate["status"], "approval_required")
+        self.assertEqual(manager.adb_calls, [])
+
+        confirmed_launch = service.launch_app("USB123", "com.android.settings", mode="app_only", confirm=True)
+        self.assertEqual(confirmed_launch["status"], "completed")
+
+    def test_risky_text_uses_word_boundaries_and_redacts_action_log(self) -> None:
+        manager = FakeManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "sessions"
+            service = AgentService(manager, artifact_dir=Path(tmp) / "artifacts", session_dir=session_dir)
+            session = service.android_session_start(
+                "USB123",
+                "check text policy",
+                allowed_packages=["com.example.app"],
+            )["session"]
+
+            # Substrings inside benign words should not trigger approval
+            benign = service.android_type_text(session["session_id"], "display preset swallow")
+            self.assertEqual(benign["result"]["status"], "completed")
+
+            # Whole risky word should trigger approval
+            risky = service.android_type_text(session["session_id"], "my secret password")
+            self.assertEqual(risky["status"], "approval_required")
+
+            # Persisted session log must redact raw text
+            saved = json.loads((session_dir / f"{session['session_id']}.json").read_text(encoding="utf-8"))
+            type_entries = [entry for entry in saved["action_log"] if entry["action"] == "type_text"]
+            self.assertTrue(type_entries)
+            for entry in type_entries:
+                self.assertEqual(entry["details"]["text"], "[REDACTED]")
+                self.assertNotIn("password", json.dumps(entry["details"]))
+
+    def test_offline_agent_and_mcp_work_without_binaries(self) -> None:
+        from unittest import mock
+
+        import scrcpy_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_bin = Path(tmp) / "missing"
+            with (
+                mock.patch.object(scrcpy_manager, "ADB_EXE", missing_bin / "adb.exe"),
+                mock.patch.object(scrcpy_manager, "SCRCPY_EXE", missing_bin / "scrcpy.exe"),
+            ):
+                service = AgentService(artifact_dir=Path(tmp) / "artifacts")
+                caps = service.capabilities()
+                shortcuts = service.list_scrcpy_shortcuts()
+                server = ScrcpyMcpServer(service)
+                init_resp = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+                tools_resp = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+
+                self.assertEqual(caps["name"], "ScrCtrl Agent")
+                self.assertTrue(shortcuts["shortcuts"])
+                self.assertIn("result", init_resp)  # type: ignore[operator]
+                self.assertTrue(tools_resp["result"]["tools"])  # type: ignore[index]
+
 
 if __name__ == "__main__":
     unittest.main()

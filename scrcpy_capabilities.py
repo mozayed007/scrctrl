@@ -371,18 +371,26 @@ RECIPES: tuple[ScrcpyRecipe, ...] = (
 )
 
 
+_VERSION_RE = re.compile(r"scrcpy\s+([^\s]+)")
+_HELP_OPTION_RE = re.compile(r"(?<![\w-])(--[a-z0-9][a-z0-9-]*)(?:[=\s,\[]|$)", flags=re.IGNORECASE)
+_KNOWN_OPTION_FLAGS: frozenset[str] = frozenset(option.flag for option in OPTIONS)
+_KNOWN_SHORT_FLAGS: frozenset[str] = frozenset({"-K", "-M", "-G", "-d", "-e", "-f", "-n", "-N", "-S", "-t", "-x"})
+_RECIPES_BY_NAME: dict[str, ScrcpyRecipe] = {item.name: item for item in RECIPES}
+
+
 def get_scrcpy_version(scrcpy_exe: Path) -> dict[str, str]:
     try:
         completed = subprocess.run([str(scrcpy_exe), "--version"], capture_output=True, text=True, timeout=10)
     except Exception as exc:
         return {"version": "unknown", "raw": "", "error": str(exc)}
-    first_line = (
-        (completed.stdout or completed.stderr or "").splitlines()[0] if (completed.stdout or completed.stderr) else ""
-    )
-    match = re.search(r"scrcpy\s+([^\s]+)", first_line)
+    raw = (completed.stdout or completed.stderr or "").strip()
+    if completed.returncode != 0:
+        return {"version": "unknown", "raw": raw, "error": f"scrcpy --version exited with code {completed.returncode}"}
+    first_line = raw.splitlines()[0] if raw else ""
+    match = _VERSION_RE.search(first_line)
     return {
         "version": match.group(1) if match else "unknown",
-        "raw": (completed.stdout or completed.stderr or "").strip(),
+        "raw": raw,
     }
 
 
@@ -396,7 +404,7 @@ def get_scrcpy_help(scrcpy_exe: Path) -> str:
 
 def parse_help_options(help_text: str) -> set[str]:
     options: set[str] = set()
-    for match in re.finditer(r"(?<![\w-])(--[a-z0-9][a-z0-9-]*)(?:[=\s,\[]|$)", help_text, flags=re.IGNORECASE):
+    for match in _HELP_OPTION_RE.finditer(help_text):
         options.add(match.group(1))
     return options
 
@@ -425,7 +433,7 @@ def recommend_recipe(
     record_file: str | None = None,
     scrcpy_exe: Path | None = None,
 ) -> dict[str, Any]:
-    recipe = next((item for item in RECIPES if item.name == name), None)
+    recipe = _RECIPES_BY_NAME.get(name)
     if recipe is None:
         raise ValueError(f"Unknown scrcpy recipe: {name}")
     if recipe.requires_package and not package:
@@ -447,22 +455,18 @@ def recommend_recipe(
 
 
 def validate_scrcpy_args(args: Sequence[str], *, known_options: set[str] | None = None) -> dict[str, Any]:
-    if known_options is None:
-        known_options = {option.flag for option in OPTIONS}
+    allowed_options = _KNOWN_OPTION_FLAGS if known_options is None else known_options
     errors: list[str] = []
-    normalized: list[str] = []
-    known_short = {"-K", "-M", "-G", "-d", "-e", "-f", "-n", "-N", "-S", "-t", "-x"}
     for arg in args:
-        normalized.append(arg)
         if not arg:
             errors.append("Empty argument is not allowed")
             continue
         if arg.startswith("--"):
             flag = arg.split("=", 1)[0]
-            if flag not in known_options:
+            if flag not in allowed_options:
                 errors.append(f"Unknown scrcpy option: {flag}")
             continue
-        if arg in known_short:
+        if arg in _KNOWN_SHORT_FLAGS:
             continue
         errors.append(f"Malformed or unsupported scrcpy arg: {arg}")
-    return {"ok": not errors, "args": normalized, "errors": errors}
+    return {"ok": not errors, "args": list(args), "errors": errors}

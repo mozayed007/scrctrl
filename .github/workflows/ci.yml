@@ -40,7 +40,7 @@ jobs:
         run: ruff format --check .
 
       - name: Run MyPy type checker
-        run: mypy --ignore-missing-imports scrcpy_manager.py scrcpy_cli.py scrcpy_legacy_menu.py scrcpy_tui.py scrcpy-menu.py
+        run: mypy --ignore-missing-imports scrcpy_manager.py scrcpy_cli.py scrcpy_legacy_menu.py scrcpy_tui.py scrcpy_tui_screens.py scrcpy_agent.py scrcpy_capabilities.py scrcpy_mcp.py scrcpy-menu.py
 
   syntax:
     name: Syntax & Import Check
@@ -121,6 +121,7 @@ jobs:
           # scrcpy binaries won't exist, so we can't run most commands,
           # but --help should work because it doesn't instantiate ScrcpyManager
           python scrcpy_cli.py --help
+          python -m unittest discover -s tests -v
 
       - name: Verify script wrapper --help works
         shell: pwsh

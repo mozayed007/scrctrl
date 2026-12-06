@@ -106,15 +106,15 @@ if TEXTUAL_AVAILABLE:
     class ProfileEditScreen(ModalScreen[dict[str, str] | None]):
         """Modal screen to add or edit a device profile."""
 
-        def __init__(self, profile: dict[str, str] | None = None) -> None:
+        def __init__(self, profile: dict[str, str] | None = None, *, is_edit: bool | None = None) -> None:
             self.profile = profile or {}
+            self.is_edit = bool(self.profile.get("name")) if is_edit is None else is_edit
             super().__init__()
 
         def compose(self) -> ComposeResult:
-            is_edit = bool(self.profile.get("name"))
-            yield Static("Edit Profile" if is_edit else "Add Profile", classes="dialog-title")
-            yield Static("Profile ID (no spaces)", classes="label")
-            yield Input(value=self.profile.get("name", ""), id="profile_id", disabled=is_edit)
+            yield Static("Edit Profile" if self.is_edit else "Add Profile", classes="dialog-title")
+            yield Static("Profile ID (letters and numbers only)", classes="label")
+            yield Input(value=self.profile.get("name", ""), id="profile_id", disabled=self.is_edit)
 
             with VerticalScroll(id="profile-edit-scroll"):
                 current_section = ""
@@ -123,15 +123,28 @@ if TEXTUAL_AVAILABLE:
                         current_section = field.section
                         yield Static(f"> {field.section}", classes="section-header")
 
-                    yield Static(field.label, classes="label")
-                    if field.type == "choice":
-                        choices = [("", "")] + [(c, c) for c in field.choices]
-                        yield Select(choices, value=self.profile.get(field.name, field.default), id=field.name)
-                    elif field.type == "bool":
+                    if field.type == "bool":
                         val = is_profile_bool_yes(self.profile.get(field.name, field.default))
                         yield Checkbox(field.label, value=val, id=field.name)
+                    elif field.type == "choice":
+                        yield Static(field.label, classes="label")
+                        choices = [("", "")] + [(c, c) for c in field.choices]
+                        current_val = self.profile.get(field.name, field.default)
+                        if current_val not in field.choices:
+                            current_val = field.default if field.default in field.choices else ""
+                        yield Select(choices, value=current_val, id=field.name)
                     else:
-                        yield Input(value=self.profile.get(field.name, field.default), id=field.name)
+                        yield Static(field.label, classes="label")
+                        placeholder = {
+                            "background_color": "#234567",
+                            "new_display": "1920x1080/160",
+                            "crop": "1080:1920:0:0",
+                        }.get(field.name, "")
+                        yield Input(
+                            value=self.profile.get(field.name, field.default),
+                            placeholder=placeholder,
+                            id=field.name,
+                        )
 
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Save", id="save", variant="primary")
@@ -145,7 +158,7 @@ if TEXTUAL_AVAILABLE:
                 if not profile_id:
                     self.app.notify("Profile ID is required.", severity="error")
                     return
-                if sanitize_profile_name(profile_id) != profile_id:
+                if not self.is_edit and sanitize_profile_name(profile_id) != profile_id:
                     self.app.notify("Profile ID can only contain letters and numbers.", severity="error")
                     return
 
@@ -153,10 +166,13 @@ if TEXTUAL_AVAILABLE:
                 for field in PROFILE_FIELDS:
                     if field.type == "bool":
                         bool_widget = self.query_one(f"#{field.name}", Checkbox)
-                        result[field.name] = "yes" if bool_widget.value else ""
+                        if bool_widget.value:
+                            result[field.name] = "yes"
+                        else:
+                            result[field.name] = "no" if field.bool_style == "negative" else ""
                     elif field.type == "choice":
                         choice_widget = self.query_one(f"#{field.name}", Select)
-                        result[field.name] = str(choice_widget.value)
+                        result[field.name] = "" if choice_widget.value == Select.BLANK else str(choice_widget.value)
                     else:
                         text_widget = self.query_one(f"#{field.name}", Input)
                         result[field.name] = text_widget.value.strip()
@@ -176,46 +192,47 @@ if TEXTUAL_AVAILABLE:
 
         def compose(self) -> ComposeResult:
             yield Static("scrcpy Keyboard Shortcuts", classes="dialog-title")
-            yield Static(
-                "MOD = Left Alt or Left Super (Windows key)\n\n"
-                "Navigation:\n"
-                "  MOD + h     Home\n"
-                "  MOD + b     Back\n"
-                "  MOD + s     App Switcher (Recent Apps)\n"
-                "  MOD + n     Notifications\n"
-                "  MOD + m     Menu\n\n"
-                "Display:\n"
-                "  MOD + f / F11    Fullscreen\n"
-                "  MOD + g          Resize 1:1\n"
-                "  MOD + w          Remove black borders\n"
-                "  MOD + r          Rotate device\n"
-                "  MOD + p          Power button\n"
-                "  MOD + o          Turn screen off\n"
-                "  MOD + Shift + o  Turn screen on\n\n"
-                "Volume:\n"
-                "  MOD + Up     Volume Up\n"
-                "  MOD + Down   Volume Down\n\n"
-                "Clipboard (Android 7+):\n"
-                "  MOD + c     Copy\n"
-                "  MOD + x     Cut\n"
-                "  MOD + v     Paste\n"
-                "  MOD + Shift+v  Paste as key events\n\n"
-                "Mouse (in scrcpy window):\n"
-                "  Right-click     Back (or Power on)\n"
-                "  Middle-click    Home\n"
-                "  4th button      App Switcher\n"
-                "  5th button      Notifications\n\n"
-                "Gestures:\n"
-                "  Ctrl+drag       Pinch-to-zoom\n"
-                "  Shift+drag      Tilt (2-finger scroll)\n"
-                "  Ctrl+Shift+drag Horizontal tilt\n\n"
-                "Window:\n"
-                "  MOD + q     Quit scrcpy\n"
-                "  MOD + i     FPS counter\n"
-                "  MOD + z     Pause display\n"
-                "  MOD + Shift+z  Unpause\n",
-                classes="dialog-body",
-            )
+            with VerticalScroll(id="help-scroll"):
+                yield Static(
+                    "MOD = Left Alt or Left Super (Windows key)\n\n"
+                    "Navigation:\n"
+                    "  MOD + h     Home\n"
+                    "  MOD + b     Back\n"
+                    "  MOD + s     App Switcher (Recent Apps)\n"
+                    "  MOD + n     Notifications\n"
+                    "  MOD + m     Menu\n\n"
+                    "Display:\n"
+                    "  MOD + f / F11    Fullscreen\n"
+                    "  MOD + g          Resize 1:1\n"
+                    "  MOD + w          Remove black borders\n"
+                    "  MOD + r          Rotate device\n"
+                    "  MOD + p          Power button\n"
+                    "  MOD + o          Turn screen off\n"
+                    "  MOD + Shift + o  Turn screen on\n\n"
+                    "Volume:\n"
+                    "  MOD + Up     Volume Up\n"
+                    "  MOD + Down   Volume Down\n\n"
+                    "Clipboard (Android 7+):\n"
+                    "  MOD + c     Copy\n"
+                    "  MOD + x     Cut\n"
+                    "  MOD + v     Paste\n"
+                    "  MOD + Shift+v  Paste as key events\n\n"
+                    "Mouse (in scrcpy window):\n"
+                    "  Right-click     Back (or Power on)\n"
+                    "  Middle-click    Home\n"
+                    "  4th button      App Switcher\n"
+                    "  5th button      Notifications\n\n"
+                    "Gestures:\n"
+                    "  Ctrl+drag       Pinch-to-zoom\n"
+                    "  Shift+drag      Tilt (2-finger scroll)\n"
+                    "  Ctrl+Shift+drag Horizontal tilt\n\n"
+                    "Window:\n"
+                    "  MOD + q     Quit scrcpy\n"
+                    "  MOD + i     FPS counter\n"
+                    "  MOD + z     Pause display\n"
+                    "  MOD + Shift+z  Unpause\n",
+                    classes="dialog-body",
+                )
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Close", id="close", variant="primary")
 
@@ -223,7 +240,7 @@ if TEXTUAL_AVAILABLE:
             if event.button.id == "close":
                 self.dismiss()
 
-    class LaunchOptionsScreen(ModalScreen[list[str] | None]):
+    class LaunchOptionsScreen(ModalScreen[tuple[str | None, list[str]] | None]):
         """Modal screen for one-off launch overrides without editing the profile."""
 
         def __init__(self, manager: ScrcpyManager, profile: dict[str, str]) -> None:
@@ -256,18 +273,14 @@ if TEXTUAL_AVAILABLE:
                 self.dismiss(None)
             elif event.button.id == "launch":
                 extra: list[str] = []
-                q = str(self.query_one("#override_quality", Select).value)
-                if q:
-                    settings = self.manager.get_quality_settings(q)
-                    from scrcpy_manager import quality_settings_to_scrcpy_args
-
-                    extra.extend(quality_settings_to_scrcpy_args(settings, include_codec_source=True))
-                vc = str(self.query_one("#override_video_codec", Select).value)
-                if vc:
-                    extra.append(f"--video-codec={vc}")
-                ac = str(self.query_one("#override_audio_codec", Select).value)
-                if ac:
-                    extra.append(f"--audio-codec={ac}")
+                q_val = self.query_one("#override_quality", Select).value
+                quality_override = None if q_val in (Select.BLANK, "") else str(q_val)
+                vc_val = self.query_one("#override_video_codec", Select).value
+                if vc_val not in (Select.BLANK, ""):
+                    extra.append(f"--video-codec={vc_val}")
+                ac_val = self.query_one("#override_audio_codec", Select).value
+                if ac_val not in (Select.BLANK, ""):
+                    extra.append(f"--audio-codec={ac_val}")
                 if self.query_one("#fullscreen", Checkbox).value:
                     extra.append("--fullscreen")
                 if self.query_one("#always_on_top", Checkbox).value:
@@ -278,7 +291,7 @@ if TEXTUAL_AVAILABLE:
                     extra.append("--turn-screen-off")
                 if self.query_one("#print_fps", Checkbox).value:
                     extra.append("--print-fps")
-                self.dismiss(extra)
+                self.dismiss((quality_override, extra))
 
     class CameraSetupScreen(ModalScreen[list[str] | None]):
         """Modal screen for camera mode options."""
@@ -303,7 +316,7 @@ if TEXTUAL_AVAILABLE:
                 ("High (1080p, 8Mbps)", "3"),
             ]
             yield Select(qualities, value="2", id="quality")
-            yield Static("Camera FPS (leave empty for default 30)", classes="label")
+            yield Static("Camera FPS (leave empty for device default)", classes="label")
             yield Input(placeholder="30", id="camera_fps")
             yield Checkbox("High-speed capture mode", value=False, id="camera_high_speed")
             yield Checkbox("Torch on start", value=False, id="camera_torch")
@@ -317,15 +330,17 @@ if TEXTUAL_AVAILABLE:
             if event.button.id == "cancel":
                 self.dismiss(None)
             elif event.button.id == "launch":
-                args: list[str] = []
-                camera_id = self.query_one("#camera_id", Input).value.strip() or "0"
-                if not is_valid_camera_id(camera_id):
-                    self.app.notify("Camera ID must be a non-negative integer.", severity="error")
-                    return
-                args.extend(["--video-source=camera", f"--camera-id={camera_id}"])
-                facing = str(self.query_one("#camera_facing", Select).value)
+                args: list[str] = ["--video-source=camera"]
+                facing_val = self.query_one("#camera_facing", Select).value
+                facing = "" if facing_val == Select.BLANK else str(facing_val)
                 if facing:
                     args.append(f"--camera-facing={facing}")
+                else:
+                    camera_id = self.query_one("#camera_id", Input).value.strip() or "0"
+                    if not is_valid_camera_id(camera_id):
+                        self.app.notify("Camera ID must be a non-negative integer.", severity="error")
+                        return
+                    args.append(f"--camera-id={camera_id}")
                 aspect_map = {"1": "16:9", "2": "4:3", "3": "1:1"}
                 aspect_val = str(self.query_one("#aspect", Select).value)
                 if aspect_val in aspect_map:
@@ -403,10 +418,11 @@ if TEXTUAL_AVAILABLE:
             yield Select(modes, value="1", id="mode")
             yield Static("Package name (e.g. com.android.settings)", classes="label")
             yield Input(placeholder="com.android.settings", id="package")
+            yield Checkbox("Keep device active", value=False, id="keep_active")
+            yield Static("Virtual display options (Virtual display mode only)", classes="section-header")
             yield Static("Virtual display spec (e.g. 1920x1080/160)", classes="label")
             yield Input(placeholder="Leave empty for default size", id="new_display_spec")
             yield Checkbox("Flex display (resizable)", value=False, id="flex_display")
-            yield Checkbox("Keep device active", value=False, id="keep_active")
             yield Checkbox("No system decorations", value=False, id="no_vd_decorations")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Launch", id="launch", variant="primary")
@@ -461,16 +477,17 @@ if TEXTUAL_AVAILABLE:
             table.add_columns("#", "Name", "Address", "Type", "Source")
             table.cursor_type = "row"
             table.zebra_stripes = True
+            type_labels = {
+                "_adb-tls-pairing._tcp": "Pairing",
+                "_adb-tls-connect._tcp": "Connect",
+                "_adb._tcp": "Legacy",
+            }
             for i, (name, ipport, source, service_type) in enumerate(self.items, 1):
-                type_label = {
-                    "_adb-tls-pairing._tcp": "Pairing",
-                    "_adb-tls-connect._tcp": "Connect",
-                    "_adb._tcp": "Legacy",
-                }.get(service_type, service_type)
+                type_label = type_labels.get(service_type, service_type)
                 table.add_row(str(i), name, ipport, type_label, source)
             yield table
             with Horizontal(classes="dialog-buttons"):
-                yield Button("Connect", id="connect", variant="primary")
+                yield Button("Pair / Connect", id="connect", variant="primary")
                 yield Button("Cancel", id="cancel", variant="default")
 
         def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -484,31 +501,6 @@ if TEXTUAL_AVAILABLE:
                     return
                 name, ipport, _source, service_type = self.items[row]
                 self.dismiss((self.manager, ipport, name, service_type))
-
-    class InputScreen(ModalScreen[str | None]):
-        """Modal screen for simple text input."""
-
-        def __init__(self, label: str, default: str = "") -> None:
-            self.label = label
-            self.default = default
-            super().__init__()
-
-        def compose(self) -> ComposeResult:
-            yield Static(self.label, classes="dialog-title")
-            yield Input(value=self.default, id="input_value")
-            with Horizontal(classes="dialog-buttons"):
-                yield Button("Save", id="save", variant="primary")
-                yield Button("Cancel", id="cancel", variant="default")
-
-        def on_button_pressed(self, event: Button.Pressed) -> None:
-            if event.button.id == "cancel":
-                self.dismiss(None)
-            elif event.button.id == "save":
-                value = self.query_one("#input_value", Input).value.strip()
-                if not value:
-                    self.app.notify(f"{self.label} is required.", severity="error")
-                    return
-                self.dismiss(value)
 
     class ProfileListScreen(ModalScreen[None]):
         """Screen to manage profiles (list, add, edit, delete)."""
@@ -545,8 +537,8 @@ if TEXTUAL_AVAILABLE:
                     p.get("serial", ""),
                     p["quality"],
                     p.get("mode", "mirror"),
-                    p.get("video_codec", ""),
-                    p.get("audio_codec", ""),
+                    p.get("video_codec") or "default",
+                    p.get("audio_codec") or "default",
                     p.get("render_fit", ""),
                 )
 

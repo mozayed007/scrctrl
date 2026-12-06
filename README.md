@@ -455,6 +455,7 @@ Already paired devices:
 | `C` | Camera mode |
 | `P` | Quick App Launcher |
 | `O` | Launch selected profile with one-off options |
+| `H` | scrcpy keyboard shortcuts help |
 | `R` | Refresh |
 | `U` | Update scrcpy/adb |
 | `X` | Shutdown ADB |

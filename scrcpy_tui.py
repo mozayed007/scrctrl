@@ -21,10 +21,7 @@ _T = TypeVar("_T")
 
 
 async def _to_thread(func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    if hasattr(asyncio, "to_thread"):
-        return await asyncio.to_thread(func, *args, **kwargs)
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+    return await asyncio.to_thread(func, *args, **kwargs)
 
 
 # Textual imports and all dependent classes live inside the try block
@@ -159,6 +156,11 @@ try:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
+        def on_unmount(self) -> None:
+            for task in list(self._tasks):
+                task.cancel()
+            self._tasks.clear()
+
         async def on_mount(self) -> None:
             # Show UI immediately, do slow operations in background
             await self._refresh_data_async()
@@ -194,12 +196,17 @@ try:
                 pass
 
         async def _refresh_data_async(self) -> None:
+            if getattr(self, "_refreshing", False):
+                return
+            self._refreshing = True
             try:
                 self.devices_data = await _to_thread(self.manager.list_devices)
                 self.profiles_data = self.manager.list_profiles()
                 self.status_message = f"{len(self.devices_data)} device(s), {len(self.profiles_data)} profile(s)"
             except Exception as exc:
                 self.status_message = f"Error: {exc}"
+            finally:
+                self._refreshing = False
 
         def refresh_data(self) -> None:
             self._run_bg(self._refresh_data_async())
@@ -230,8 +237,8 @@ try:
                         profile["nickname"],
                         profile.get("quality", "balanced"),
                         profile.get("mode", "mirror"),
-                        profile.get("video_codec", "-") or "default",
-                        profile.get("audio_codec", "-") or "default",
+                        profile.get("video_codec") or "default",
+                        profile.get("audio_codec") or "default",
                     )
 
         def watch_status_message(self, message: str) -> None:
@@ -258,16 +265,38 @@ try:
                 return self.profiles_data[idx]
             return None
 
-        def _launch_profile(self, profile_name: str) -> None:
-            self.status_message = f"Launching {profile_name}..."
+        def _launch_profile(
+            self,
+            profile_name: str,
+            *,
+            extra: list[str] | None = None,
+            quality_override: str | None = None,
+        ) -> None:
+            self._run_bg(self._do_launch_profile(profile_name, extra=extra or [], quality_override=quality_override))
+
+        async def _do_launch_profile(
+            self,
+            profile_name: str,
+            *,
+            extra: list[str] | None = None,
+            quality_override: str | None = None,
+        ) -> None:
+            suffix = " with options" if (extra or quality_override) else ""
+            self.status_message = f"Launching {profile_name}{suffix}..."
             try:
-                result = self.manager.launch_profile(profile_name, detach=True)
+                result = await _to_thread(
+                    self.manager.launch_profile,
+                    profile_name,
+                    extra=extra or [],
+                    quality_override=quality_override,
+                    detach=True,
+                )
                 if isinstance(result, subprocess.Popen):
-                    self.app.notify(f"Launched {profile_name} (pid {result.pid})")
+                    self.app.notify(f"Launched {profile_name}{suffix} (pid {result.pid})")
                 elif result != 0:
                     self.app.push_screen(MessageScreen(f"scrcpy exited with code {result}", "Launch Error"))
                 else:
-                    self.app.notify(f"Launched {profile_name}")
+                    self.app.notify(f"Launched {profile_name}{suffix}")
             except Exception as exc:
                 self.app.push_screen(MessageScreen(str(exc), "Launch Error"))
             self.refresh_data()
@@ -420,17 +449,9 @@ try:
                 self.app.notify(f"Paired with {name}")
                 await asyncio.sleep(2)
 
-                devices = await _to_thread(manager.mdns_discover)
                 selected_ip = ipport.split(":")[0]
-                connect_device = None
-                for d in devices:
-                    if d.service_type == "_adb-tls-connect._tcp":
-                        d_ip = d.ipport.split(":")[0]
-                        if d_ip == selected_ip:
-                            connect_device = d
-                            break
-
-                if not connect_device:
+                connect_ipport = await _to_thread(manager.discover_device_port, selected_ip)
+                if not connect_ipport:
                     self.app.push_screen(
                         MessageScreen(
                             "Device paired but not found in connection list. Please try discovery again.",
@@ -439,8 +460,8 @@ try:
                     )
                     return
 
-                self.app.notify(f"Found connection port: {connect_device.ipport}")
-                await self._do_discover_connect((manager, connect_device.ipport, name, connect_device.service_type))
+                self.app.notify(f"Found connection port: {connect_ipport}")
+                await self._do_discover_connect((manager, connect_ipport, name, "_adb-tls-connect._tcp"))
             except Exception as exc:
                 self.app.push_screen(MessageScreen(str(exc), "Pairing Error"))
             self.refresh_data()
@@ -481,7 +502,6 @@ try:
                 except Exception as exc:
                     self.app.push_screen(MessageScreen(str(exc), "Save Error"))
 
-            # Pre-fill profile edit with discovered device info
             prefill = {
                 "name": sanitize_profile_name(name),
                 "nickname": name,
@@ -490,7 +510,7 @@ try:
                 "quality": "balanced",
                 "mode": "mirror",
             }
-            self.app.push_screen(ProfileEditScreen(prefill), on_profile_edit)
+            self.app.push_screen(ProfileEditScreen(prefill, is_edit=False), on_profile_edit)
 
         def action_setup(self) -> None:
             self.app.push_screen(
@@ -515,18 +535,21 @@ try:
                 self.app.push_screen(MessageScreen(str(exc), "Setup Error"))
             self.refresh_data()
 
-        async def action_camera(self) -> None:
+        async def _select_device_then(self, title: str, callback: Callable[[Device], None]) -> None:
             devices = await _to_thread(self.manager.list_devices)
             if not devices:
-                self.app.push_screen(MessageScreen("No connected devices found.", "Camera Mode"))
+                self.app.push_screen(MessageScreen("No connected devices found.", title))
                 return
             if len(devices) == 1:
-                self._open_camera_setup(devices[0])
+                callback(devices[0])
                 return
             self.app.push_screen(
-                DeviceSelectScreen(devices, "Camera Mode Device"),
-                lambda device: self._open_camera_setup(device) if device else None,
+                DeviceSelectScreen(devices, f"{title} Device"),
+                lambda device: callback(device) if device else None,
             )
+
+        async def action_camera(self) -> None:
+            await self._select_device_then("Camera Mode", self._open_camera_setup)
 
         def _open_camera_setup(self, device: Device) -> None:
             self.app.push_screen(
@@ -552,17 +575,7 @@ try:
             self._run_scrcpy(args)
 
         async def action_quickapp(self) -> None:
-            devices = await _to_thread(self.manager.list_devices)
-            if not devices:
-                self.app.push_screen(MessageScreen("No connected devices found.", "Quick App"))
-                return
-            if len(devices) == 1:
-                self._open_quickapp_setup(devices[0])
-                return
-            self.app.push_screen(
-                DeviceSelectScreen(devices, "Quick App Device"),
-                lambda device: self._open_quickapp_setup(device) if device else None,
-            )
+            await self._select_device_then("Quick App", self._open_quickapp_setup)
 
         def _open_quickapp_setup(self, device: Device) -> None:
             self.app.push_screen(
@@ -629,24 +642,14 @@ try:
                 return
             self.app.push_screen(
                 LaunchOptionsScreen(self.manager, profile),
-                lambda extra: self._on_launch_options(extra, profile["name"]),
+                lambda options: self._on_launch_options(options, profile["name"]),
             )
 
-        def _on_launch_options(self, extra: list[str] | None, profile_name: str) -> None:
-            if extra is None:
+        def _on_launch_options(self, options: tuple[str | None, list[str]] | None, profile_name: str) -> None:
+            if options is None:
                 return
-            self.status_message = f"Launching {profile_name} with options..."
-            try:
-                result = self.manager.launch_profile(profile_name, extra=extra, detach=True)
-                if isinstance(result, subprocess.Popen):
-                    self.app.notify(f"Launched {profile_name} with options (pid {result.pid})")
-                elif result != 0:
-                    self.app.push_screen(MessageScreen(f"scrcpy exited with code {result}", "Launch Error"))
-                else:
-                    self.app.notify(f"Launched {profile_name} with options")
-            except Exception as exc:
-                self.app.push_screen(MessageScreen(str(exc), "Launch Error"))
-            self.refresh_data()
+            quality_override, extra = options
+            self._launch_profile(profile_name, extra=extra, quality_override=quality_override)
 
         def action_shutdown(self) -> None:
             self.app.push_screen(

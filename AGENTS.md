@@ -114,15 +114,10 @@ The canonical place where CLI flags are generated from profile + quality setting
 Key logic:
 1. `-s <connection>` always first
 2. `--window-title` is auto-generated
-3. Quality settings are applied (bitrate, fps, buffers, resolution, codecs, source)
+3. Quality settings from `quality.ini` are applied via `quality_settings_to_scrcpy_args` (bitrate, fps, buffers, resolution)
 4. Mode flags: `--otg`, `--video-source=camera`
-5. New display: `--new-display=<spec>` (if `mode != otg`)
-6. Flex display: `--flex-display` (if `mode != otg`)
-7. Window/rendering: `--keep-active`, `--background-color`, `--render-fit`, `--no-window-aspect-ratio-lock`, `--orientation`
-8. Behavior: `--no-control`, `--power-off-on-close`
-9. Recording: `--record`, `--record-format`
-10. Profile-level codec overrides (take final precedence over quality presets)
-11. `extra` args from CLI are appended last
+5. `PROFILE_FIELDS` with `scrcpy_flag` are emitted in schema order (respecting `mode_excludes`); fields with `preset_key` (`video_codec`, `audio_codec`, `audio_source`) fall back to the quality preset when empty
+6. `extra` args from CLI are appended last
 
 ## Validation Helpers
 
@@ -141,7 +136,7 @@ Key logic:
 - Use `list[str]` instead of `List[str]`
 - Use `configparser.ConfigParser(interpolation=None)` and `parser.optionxform = str` to preserve case
 - Always create `.bak` backup before overwriting INI files
-- All UI code lives in `scrcpy_tui.py` or `scrcpy_legacy_menu.py`; `scrcpy_manager.py` is pure library
+- All UI code lives in `scrcpy_tui.py`, `scrcpy_tui_screens.py`, or `scrcpy_legacy_menu.py`; `scrcpy_manager.py` is pure library
 - TUI widgets are created inside `try: ... except ImportError:` so the module remains importable without Textual
 - Use `logger = logging.getLogger(__name__)` for debug output; enable with `SCRCPY_DEBUG=1`
 
@@ -149,15 +144,12 @@ Key logic:
 
 1. Add the constant list (e.g., `NEW_OPTIONS = [...]`) to `scrcpy_manager.py`
 2. Add a validation helper if needed
-3. Add the field to `get_profile`, `list_profiles`, `save_profile`
-4. Add the flag to `build_scrcpy_args`
-5. Add the field to `ProfileEditScreen` (TUI) and `_prompt_profile_fields` (legacy menu)
-6. Add CLI argument to `build_parser` in `scrcpy_cli.py`
-7. Add to `_build_extra_from_args` in `scrcpy_cli.py`
-8. Update `config/quality.ini` if the preset should include it
-9. Update `scrcpy_agent.py` JSON-safe service methods if the flag should be agent-addressable
-10. Update `scrcpy_mcp.py` tool/resource schemas if the flag should be exposed to MCP clients
-11. Update `README.md`, `AGENTS.md`, and tests
+3. Add a `ProfileField` entry to `PROFILE_FIELDS` in `scrcpy_manager.py` (wires `get_profile`, `list_profiles`, `save_profile`, `build_scrcpy_args`, `ProfileEditScreen`, and `_prompt_profile_fields` automatically)
+4. Add CLI argument to `add_launch_overrides` and `CLI_OVERRIDE_FLAGS` in `scrcpy_cli.py`
+5. Update `config/quality.ini` if the preset should include it
+6. Update `scrcpy_agent.py` JSON-safe service methods if the flag should be agent-addressable
+7. Update `scrcpy_mcp.py` tool/resource schemas if the flag should be exposed to MCP clients
+8. Update `README.md`, `AGENTS.md`, and tests
 
 ## Agent Experience / Android CUA
 

@@ -132,6 +132,32 @@ class CliManagerTests(unittest.TestCase):
         self.assertNotIn("--video-bit-rate=8M", args)
         self.assertNotIn("--video-codec=h265", args)
 
+    def test_validation_helpers_handle_malformed_display_and_underscore_packages(self) -> None:
+        from scrcpy_manager import is_valid_new_display, is_valid_package_name
+
+        self.assertFalse(is_valid_new_display("1920x1080x2"))
+        self.assertFalse(is_valid_new_display("0x0/0"))
+        self.assertTrue(is_valid_new_display("1920x1080/160"))
+        self.assertTrue(is_valid_package_name("com.sec.android.app.my_files"))
+        self.assertFalse(is_valid_package_name("invalid"))
+
+    def test_discover_device_port_matches_legacy_ip_with_port(self) -> None:
+        from scrcpy_manager import DiscoveredDevice
+
+        class MdnsManager(DummyManager):
+            def mdns_discover(self) -> list[DiscoveredDevice]:
+                return [
+                    DiscoveredDevice(
+                        name="Pixel",
+                        ipport="192.168.1.31:41234",
+                        source="mDNS",
+                        service_type="_adb-tls-connect._tcp",
+                    )
+                ]
+
+        manager = MdnsManager()
+        self.assertEqual(manager.discover_device_port("192.168.1.31:5555"), "192.168.1.31:41234")
+
 
 if __name__ == "__main__":
     unittest.main()

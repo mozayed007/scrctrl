@@ -290,11 +290,10 @@ def is_valid_package_name(package_name: str) -> bool:
     """
     if not package_name:
         return False
-    # Basic validation: at least one dot, alphanumeric and dots only
     parts = package_name.split(".")
     if len(parts) < 2:
         return False
-    return all(part.isalnum() for part in parts)
+    return all(part and part[0].isalpha() and all(ch.isalnum() or ch == "_" for ch in part) for part in parts)
 
 
 def is_valid_choice(value: str, choices: Iterable[str]) -> bool:
@@ -354,16 +353,17 @@ def is_valid_new_display(value: str) -> bool:
     parts = value.split("/")
     if len(parts) == 2:
         res, dpi = parts
-        if not dpi.isdigit():
+        if not dpi.isdigit() or int(dpi) <= 0:
             return False
     elif len(parts) == 1:
         res = parts[0]
     else:
         return False
-    if "x" not in res:
+    dims = res.split("x")
+    if len(dims) != 2:
         return False
-    w, h = res.split("x")
-    return w.isdigit() and h.isdigit()
+    w, h = dims
+    return w.isdigit() and h.isdigit() and int(w) > 0 and int(h) > 0
 
 
 def is_profile_bool_yes(value: str) -> bool:
@@ -565,13 +565,19 @@ class ScrcpyManager:
     device discovery, profile management, wireless setup, and scrcpy launching.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, require_binaries: bool = True) -> None:
         """Initialize the ScrcpyManager.
 
+        Args:
+            require_binaries: If True, verify adb.exe and scrcpy.exe exist on init.
+
         Raises:
-            SystemExit: If required binaries (adb.exe, scrcpy.exe) are missing
+            SystemExit: If require_binaries is True and required binaries are missing
         """
-        self.ensure_paths()
+        if require_binaries:
+            self.ensure_paths()
+        else:
+            CONFIG_DIR.mkdir(exist_ok=True)
         self.env = os.environ.copy()
         self.env["PATH"] = str(BIN_DIR) + os.pathsep + self.env.get("PATH", "")
 
@@ -774,6 +780,8 @@ class ScrcpyManager:
         Returns:
             CompletedProcess instance with ADB command result
         """
+        if not ADB_EXE.exists():
+            raise FileNotFoundError(f"Missing required binary: {ADB_EXE}. Run 'scrctrl update' first.")
         if timeout is None:
             timeout = ADB_TIMEOUT
         return self.run([str(ADB_EXE), *args], check=check, timeout=timeout)
@@ -794,6 +802,8 @@ class ScrcpyManager:
         Returns:
             Scrcpy process exit code (blocking) or Popen handle (detached)
         """
+        if not SCRCPY_EXE.exists():
+            raise FileNotFoundError(f"Missing required binary: {SCRCPY_EXE}. Run 'scrctrl update' first.")
         cmd = [str(SCRCPY_EXE), *args]
         if detach:
             return subprocess.Popen(cmd, cwd=ROOT, env=self.env)
@@ -881,13 +891,29 @@ class ScrcpyManager:
             )
         return devices
 
+    @staticmethod
+    def _profile_from_parser(parser: configparser.ConfigParser, profile_name: str) -> dict[str, str]:
+        result: dict[str, str] = {"name": profile_name}
+        for field in PROFILE_FIELDS:
+            if field.name == "nickname":
+                value = parser.get(profile_name, "nickname", fallback=profile_name).strip()
+            else:
+                value = parser.get(profile_name, field.name, fallback=field.default).strip()
+                if field.name == "quality":
+                    value = normalize_quality_name(value or DEFAULT_QUALITY)
+                elif field.name == "mode" and not value:
+                    value = field.default
+            result[field.name] = value
+        return result
+
     def list_profiles(self) -> list[dict[str, str]]:
         """List all saved device profiles.
 
         Returns:
             List of dictionaries containing profile information
         """
-        return [self.get_profile(section) for section in self.get_device_profiles().sections()]
+        parser = self.get_device_profiles()
+        return [self._profile_from_parser(parser, section) for section in parser.sections()]
 
     def get_profile(self, profile_name: str) -> dict[str, str]:
         """Get a specific device profile.
@@ -904,16 +930,7 @@ class ScrcpyManager:
         parser = self.get_device_profiles()
         if not parser.has_section(profile_name):
             raise ValueError(f"Profile '{profile_name}' was not found")
-        result: dict[str, str] = {"name": profile_name}
-        for field in PROFILE_FIELDS:
-            if field.name == "nickname":
-                value = parser.get(profile_name, "nickname", fallback=profile_name).strip()
-            else:
-                value = parser.get(profile_name, field.name, fallback=field.default).strip()
-                if field.name in ("quality", "mode") and not value:
-                    value = field.default
-            result[field.name] = value
-        return result
+        return self._profile_from_parser(parser, profile_name)
 
     def save_profile(self, profile_name: str, **fields: str) -> None:
         """Save or update a device profile.
@@ -925,25 +942,20 @@ class ScrcpyManager:
         Raises:
             ValueError: If profile has neither IP nor serial, or if any field is invalid
         """
-        # Validate connection
         if not fields.get("ip") and not fields.get("serial"):
             raise ValueError("Profile must have either an IP address or serial number")
 
-        # Validate mode
-        mode = fields.get("mode", DEFAULT_MODE)
-        if mode and mode not in MODES:
-            raise ValueError(f"Invalid mode: {mode}. Must be one of {MODES}")
-
-        # Validate new display
         new_display = fields.get("new_display", "")
         if new_display and not is_valid_new_display(new_display):
             raise ValueError(f"Invalid new display spec: {new_display}. Expected format like 1920x1080/160")
 
-        # Validate choice fields
+        canonical_choices: dict[str, dict[str, str]] = {}
         for field in PROFILE_FIELDS:
             if field.choices:
+                lookup = {c.lower(): c for c in field.choices}
+                canonical_choices[field.name] = lookup
                 value = fields.get(field.name, "").strip()
-                if value and not is_valid_choice(value, field.choices):
+                if value and value.lower() not in lookup:
                     raise ValueError(f"Invalid {field.name}: {value}. Must be one of {field.choices}")
 
         parser = self.get_device_profiles()
@@ -957,7 +969,9 @@ class ScrcpyManager:
             elif field.name == "quality":
                 value = normalize_quality_name(value or DEFAULT_QUALITY)
             elif field.name == "mode":
-                value = value or DEFAULT_MODE
+                value = canonical_choices["mode"].get(value.lower(), DEFAULT_MODE) if value else DEFAULT_MODE
+            elif field.choices and value:
+                value = canonical_choices[field.name][value.lower()]
 
             if value:
                 parser[profile_name][field.name] = value
@@ -1218,7 +1232,7 @@ class ScrcpyManager:
                 value = profile.get(field.name, "")
                 if value:
                     if field.type == "bool":
-                        print(f"{field.label}: yes")
+                        print(f"{field.label}: {'yes' if is_profile_bool_yes(value) else 'no'}")
                     else:
                         print(f"{field.label}: {value}")
             print(f"Command:    {quote_command([str(SCRCPY_EXE), *args])}\n")
@@ -1387,12 +1401,13 @@ class ScrcpyManager:
         Returns:
             IP:port string if found, None otherwise
         """
+        target_ip = ip.split(":")[0]
         devices = self.mdns_discover()
         for device in devices:
             if device.service_type in ("_adb-tls-connect._tcp", "_adb._tcp"):
                 device_ip = device.ipport.split(":")[0]
-                if device_ip == ip:
-                    logger.debug(f"Found device {ip} at {device.ipport} via mDNS")
+                if device_ip == target_ip:
+                    logger.debug(f"Found device {target_ip} at {device.ipport} via mDNS")
                     return device.ipport
         return None
 

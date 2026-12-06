@@ -22,6 +22,9 @@ from subprocess import Popen
 from typing import Any
 
 from scrcpy_capabilities import (
+    FEATURES,
+    RECIPES,
+    SHORTCUTS,
     build_catalog,
     get_scrcpy_version,
     recommend_recipe,
@@ -29,14 +32,18 @@ from scrcpy_capabilities import (
 )
 from scrcpy_manager import (
     ADB_EXE,
+    ADB_TIMEOUT,
     BIN_DIR,
     DEFAULT_ADB_PORT,
+    DEFAULT_MODE,
+    DEFAULT_QUALITY,
     SCRCPY_EXE,
     Device,
     ScrcpyManager,
+    is_valid_ipv4,
     is_valid_package_name,
+    is_valid_port,
     quote_command,
-    sanitize_profile_name,
 )
 
 AGENT_ROOT = Path(tempfile.gettempdir()) / "scrctrl-agent"
@@ -93,14 +100,32 @@ RISKY_TEXT_PATTERNS = (
     "allow",
 )
 
-RISKY_PACKAGES = (
-    "com.android.vending",
-    "com.google.android.permissioncontroller",
-    "com.android.permissioncontroller",
-    "com.google.android.packageinstaller",
-    "com.android.packageinstaller",
-    "com.android.settings",
+RISKY_PACKAGES: frozenset[str] = frozenset(
+    {
+        "com.android.vending",
+        "com.google.android.permissioncontroller",
+        "com.android.permissioncontroller",
+        "com.google.android.packageinstaller",
+        "com.android.packageinstaller",
+        "com.android.settings",
+    }
 )
+
+_RISKY_TEXT_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (pattern, re.compile(rf"\b{re.escape(pattern)}\b", re.IGNORECASE)) for pattern in RISKY_TEXT_PATTERNS
+)
+MAX_WAIT_SECONDS = 60.0
+_SHELL_META_RE = re.compile(r"([\"'`$\\;&|<>(){}\[\]*?!#~])")
+_KEYEVENT_RE = re.compile(r"^(?:\d+|[A-Z0-9_]+)$")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_FOCUSED_LINE_RE = re.compile(r"(?:mCurrentFocus|mFocusedApp|topResumedActivity|mResumedActivity)")
+_PKG_SLASH_RE = re.compile(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/")
+_PKG_NAME_RE = re.compile(r"packageName=([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)")
+
+
+def _safe_artifact_stem(serial: str) -> str:
+    cleaned = _SAFE_FILENAME_RE.sub("_", serial).strip("._")
+    return cleaned or "device"
 
 
 def _jsonable_process_result(value: int | Popen[Any]) -> dict[str, Any]:
@@ -118,10 +143,13 @@ def _normalize_allowed_packages(allowed_packages: list[str] | None) -> set[str]:
 def _adb_input_text(value: str) -> str:
     """Escape text for `adb shell input text`.
 
-    The Android input command uses `%s` for spaces. Passing the command through
-    subprocess argument lists avoids host-shell quoting issues.
+    Android's `adb shell` evaluates arguments through `/system/bin/sh`, so both
+    `input text` (% / spaces) and POSIX shell metacharacters must be escaped.
     """
-    return value.replace("%", "%25").replace(" ", "%s")
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise ValueError("Control characters are not allowed in type_text")
+    escaped = value.replace("%", "%25").replace(" ", "%s")
+    return _SHELL_META_RE.sub(r"\\\1", escaped)
 
 
 @dataclass
@@ -206,13 +234,21 @@ class AndroidComputer:
             [str(ADB_EXE), "-s", self.serial, "exec-out", "screencap", "-p"],
             text=False,
             capture_output=True,
+            timeout=ADB_TIMEOUT,
         )
+        if completed.returncode != 0:
+            err = completed.stderr
+            err_text = (
+                err.decode("utf-8", errors="replace").strip() if isinstance(err, bytes) else str(err or "").strip()
+            )
+            raise RuntimeError(f"ADB screenshot failed (exit {completed.returncode}): {err_text or 'unknown error'}")
         raw = completed.stdout or b""
         if isinstance(raw, str):
             raw_bytes = raw.encode("latin1")
         else:
             raw_bytes = raw
-        path = self.artifact_dir / f"{self.serial}-{int(time.time() * 1000)}.png"
+        stem = _safe_artifact_stem(self.serial)
+        path = self.artifact_dir / f"{stem}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.png"
         path.write_bytes(raw_bytes)
         result: dict[str, Any] = {
             "serial": self.serial,
@@ -228,9 +264,16 @@ class AndroidComputer:
     def dump_ui(self) -> dict[str, Any]:
         remote_path = "/sdcard/window_dump.xml"
         dump = self.manager.adb("-s", self.serial, "shell", "uiautomator", "dump", remote_path)
+        if dump.returncode != 0:
+            err = (dump.stderr or dump.stdout or "").strip()
+            raise RuntimeError(f"ADB uiautomator dump failed (exit {dump.returncode}): {err or 'unknown error'}")
         xml_result = self.manager.adb("-s", self.serial, "exec-out", "cat", remote_path)
+        if xml_result.returncode != 0:
+            err = (xml_result.stderr or xml_result.stdout or "").strip()
+            raise RuntimeError(f"ADB UI dump read failed (exit {xml_result.returncode}): {err or 'unknown error'}")
         xml_text = (xml_result.stdout or "").strip()
-        path = self.artifact_dir / f"{self.serial}-{int(time.time() * 1000)}.xml"
+        stem = _safe_artifact_stem(self.serial)
+        path = self.artifact_dir / f"{stem}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.xml"
         path.write_text(xml_text, encoding="utf-8")
         nodes = self._summarize_ui_nodes(xml_text)
         return {
@@ -271,7 +314,10 @@ class AndroidComputer:
         return self._completed("type_text", completed.returncode, {"text": text, "adb_text": escaped})
 
     def keyevent(self, key: str) -> dict[str, Any]:
-        key_name = KEYEVENTS.get(key.strip().lower(), key.strip())
+        raw_key = key.strip()
+        key_name = KEYEVENTS.get(raw_key.lower(), raw_key)
+        if not key_name or not _KEYEVENT_RE.match(key_name):
+            raise ValueError(f"Invalid Android keyevent: {key}")
         completed = self.manager.adb("-s", self.serial, "shell", "input", "keyevent", key_name)
         return self._completed("keyevent", completed.returncode, {"key": key, "keyevent": key_name})
 
@@ -292,8 +338,9 @@ class AndroidComputer:
         return self._completed("start_app", completed.returncode, {"package": package})
 
     def wait(self, seconds: float = 1.0) -> dict[str, Any]:
-        time.sleep(max(0.0, seconds))
-        return {"status": "completed", "action": "wait", "seconds": seconds}
+        clamped = min(max(0.0, float(seconds)), MAX_WAIT_SECONDS)
+        time.sleep(clamped)
+        return {"status": "completed", "action": "wait", "seconds": clamped}
 
     def current_foreground_package(self) -> str:
         commands = (
@@ -301,15 +348,19 @@ class AndroidComputer:
             ["dumpsys", "window", "windows"],
             ["dumpsys", "activity", "activities"],
         )
-        patterns = (
-            re.compile(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/"),
-            re.compile(r"packageName=([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)"),
-        )
+        patterns = (_PKG_SLASH_RE, _PKG_NAME_RE)
         for command in commands:
             try:
                 output = self.manager.adb_shell(self.serial, command)
             except Exception:
                 continue
+            for line in output.splitlines():
+                if not _FOCUSED_LINE_RE.search(line):
+                    continue
+                for pattern in patterns:
+                    match = pattern.search(line)
+                    if match:
+                        return match.group(1)
             for pattern in patterns:
                 match = pattern.search(output)
                 if match:
@@ -358,7 +409,7 @@ class AgentService:
         artifact_dir: Path | None = None,
         session_dir: Path | None = None,
     ) -> None:
-        self.manager = manager or ScrcpyManager()
+        self.manager = manager or ScrcpyManager(require_binaries=False)
         self.artifact_dir = artifact_dir or default_agent_artifact_dir()
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         self.session_dir = session_dir
@@ -458,17 +509,17 @@ class AgentService:
         return {"scrcpy": get_scrcpy_version(SCRCPY_EXE)}
 
     def list_scrcpy_features(self) -> dict[str, Any]:
-        return {"features": build_catalog(SCRCPY_EXE)["features"]}
+        return {"features": [asdict(item) for item in FEATURES]}
 
     def list_scrcpy_options(self) -> dict[str, Any]:
         catalog = build_catalog(SCRCPY_EXE)
         return {"version": catalog["version"], "options": catalog["options"]}
 
     def list_scrcpy_shortcuts(self) -> dict[str, Any]:
-        return {"shortcuts": build_catalog(SCRCPY_EXE)["shortcuts"]}
+        return {"shortcuts": [asdict(item) for item in SHORTCUTS]}
 
     def list_scrcpy_recipes(self) -> dict[str, Any]:
-        return {"recipes": build_catalog(SCRCPY_EXE)["recipes"]}
+        return {"recipes": [asdict(item) for item in RECIPES]}
 
     def recommend_scrcpy_recipe(
         self,
@@ -541,11 +592,32 @@ class AgentService:
         (success, message, serial), output = self._call_quietly(self.manager.connect_wireless, ipport)
         return {"success": success, "message": message, "serial": serial, "output": output}
 
-    def pair_wireless(self, ipport: str, pairing_code: str) -> dict[str, Any]:
-        (success, message), output = self._call_quietly(self.manager.pair_device, ipport, pairing_code)
+    def pair_wireless(self, ipport: str, pairing_code: str, *, confirm: bool = False) -> dict[str, Any]:
+        parts = ipport.strip().split(":")
+        if len(parts) != 2 or not is_valid_ipv4(parts[0]) or not is_valid_port(parts[1]):
+            raise ValueError(f"Invalid wireless pairing endpoint (expected IP:PORT): {ipport}")
+        code = pairing_code.strip()
+        if not code.isdigit() or not (4 <= len(code) <= 8):
+            raise ValueError("Invalid pairing code (expected 4-8 digits)")
+        if not confirm:
+            return {
+                "status": "approval_required",
+                "action": "pair_wireless",
+                "ipport": ipport.strip(),
+                "reason": "Wireless pairing authorizes this host with the Android device",
+                "confirm_hint": "Re-run with confirm=True after user confirmation",
+            }
+        (success, message), output = self._call_quietly(self.manager.pair_device, ipport.strip(), code)
         return {"success": success, "message": message, "output": output}
 
-    def shutdown_adb(self) -> dict[str, Any]:
+    def shutdown_adb(self, *, confirm: bool = False) -> dict[str, Any]:
+        if not confirm:
+            return {
+                "status": "approval_required",
+                "action": "shutdown_adb",
+                "reason": "Stopping ADB disconnects all active Android devices and sessions",
+                "confirm_hint": "Re-run with confirm=True after user confirmation",
+            }
         exit_code, output = self._call_quietly(self.manager.shutdown)
         return {"exit_code": exit_code, "output": output}
 
@@ -595,11 +667,22 @@ class AgentService:
         mode: str = "mirror",
         flex_display: bool = False,
         detach: bool = True,
+        confirm: bool = False,
     ) -> dict[str, Any]:
         if not is_valid_package_name(package):
             raise ValueError(f"Invalid package name: {package}")
         if mode not in {"mirror", "virtual", "app_only"}:
             raise ValueError("mode must be one of: mirror, virtual, app_only")
+        if package in RISKY_PACKAGES and not confirm:
+            return {
+                "status": "approval_required",
+                "action": "launch_app",
+                "serial": serial,
+                "package": package,
+                "mode": mode,
+                "reason": f"Package '{package}' may change apps, permissions, or purchases",
+                "confirm_hint": "Re-run with confirm=True after user confirmation",
+            }
         if mode == "app_only":
             computer = AndroidComputer(self.manager, serial, self.artifact_dir)
             return computer.start_app(package)
@@ -614,24 +697,22 @@ class AgentService:
     def start_mirror(self, profile_or_serial: str, *, detach: bool = True) -> dict[str, Any]:
         try:
             self.manager.get_profile(profile_or_serial)
-            return self.launch_profile(profile_or_serial, detach=detach)
         except ValueError:
             device = Device(
                 serial=profile_or_serial, state="device", kind="WIRELESS" if ":" in profile_or_serial else "USB"
             )
-            temp_profile_name = sanitize_profile_name(profile_or_serial)
             profile = {
-                "name": temp_profile_name,
                 "nickname": profile_or_serial,
                 "ip": "",
                 "serial": profile_or_serial,
-                "quality": "balanced",
-                "mode": "mirror",
+                "quality": DEFAULT_QUALITY,
+                "mode": DEFAULT_MODE,
             }
             args = self.manager.build_scrcpy_args(
                 profile=profile, connection=device.serial, connection_type=device.kind
             )
             return _jsonable_process_result(self.manager.scrcpy(args, detach=detach))
+        return self.launch_profile(profile_or_serial, detach=detach)
 
     def android_session_start(
         self,
@@ -717,6 +798,7 @@ class AgentService:
             self._save_session(session)
             return {"session": session.to_dict(), **policy}
         session.pending_approvals.pop(approval_id, None)
+        self._save_session(session)
         result = self._execute_control(session, action["action"], action["params"])
         self._log(
             session,
@@ -733,14 +815,17 @@ class AgentService:
         except ValueError:
             return profile_or_serial
         serial = profile.get("serial", "")
-        connected = {device.serial for device in self.manager.list_devices()}
-        if serial and serial in connected:
-            return serial
+        if serial:
+            connected = {device.serial for device in self.manager.list_devices()}
+            if serial in connected:
+                return serial
         ip = profile.get("ip", "")
         if ip:
+            discovered = self.manager.discover_device_port(ip)
+            target = discovered or (ip if ":" in ip else f"{ip}:{DEFAULT_ADB_PORT}")
             (success, message, connected_serial), _output = self._call_quietly(
                 self.manager.connect_wireless,
-                f"{ip}:{DEFAULT_ADB_PORT}",
+                target,
             )
             if success and connected_serial:
                 return str(connected_serial)
@@ -779,7 +864,8 @@ class AgentService:
             result = computer.keyevent(str(params["key"]))
         elif action == "start_app":
             result = computer.start_app(str(params["package"]))
-            session.current_package = str(params["package"])
+            if result.get("returncode") == 0:
+                session.current_package = str(params["package"])
         else:
             raise ValueError(f"Unsupported Android action: {action}")
         if action != "start_app":
@@ -820,9 +906,9 @@ class AgentService:
             )
 
         if allow_approval and action == "type_text":
-            text = str(params.get("text", "")).lower()
-            for pattern in RISKY_TEXT_PATTERNS:
-                if pattern in text:
+            text = str(params.get("text", ""))
+            for pattern, regex in _RISKY_TEXT_REGEXES:
+                if regex.search(text):
                     return self._approval_required(session, action, params, f"Text contains risky term '{pattern}'")
         return None
 
@@ -862,7 +948,9 @@ class AgentService:
         if self.session_dir is None:
             return
         path = self._session_path(session.session_id)
-        path.write_text(json.dumps(session.to_storage(), indent=2, sort_keys=True), encoding="utf-8")
+        tmp_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        tmp_path.write_text(to_json(session.to_storage()), encoding="utf-8")
+        tmp_path.replace(path)
 
     def _load_session(self, session_id: str) -> AndroidSession | None:
         if self.session_dir is None:
@@ -891,8 +979,13 @@ class AgentService:
 
     @staticmethod
     def _log(session: AndroidSession, action: str, status: str, details: dict[str, Any]) -> None:
+        safe_details = dict(details)
+        if action == "type_text" and "text" in safe_details:
+            raw_text = str(safe_details["text"])
+            safe_details["text"] = "[REDACTED]"
+            safe_details["length"] = len(raw_text)
         session.action_log.append(
-            AndroidActionLog(action=action, status=status, timestamp=time.time(), details=details)
+            AndroidActionLog(action=action, status=status, timestamp=time.time(), details=safe_details)
         )
 
     @staticmethod
@@ -903,13 +996,10 @@ class AgentService:
         return result, buffer.getvalue().strip()
 
     def _scrcpy_list(self, serial: str, list_flag: str) -> dict[str, Any]:
-        catalog = build_catalog(SCRCPY_EXE)
-        validation = validate_scrcpy_args(
-            [list_flag], known_options=set(catalog.get("help_detected_options", [])) or None
-        )
+        validation = self.validate_scrcpy_args([list_flag])
         if not validation["ok"]:
             raise ValueError("; ".join(validation["errors"]))
-        completed = self.manager.run([str(SCRCPY_EXE), "-s", serial, list_flag], timeout=30)
+        completed = self.manager.run([str(SCRCPY_EXE), "-s", serial, list_flag], timeout=ADB_TIMEOUT)
         output = "\n".join(part for part in [completed.stdout, completed.stderr] if part).strip()
         return {
             "serial": serial,
@@ -940,7 +1030,7 @@ def agent_doctor() -> dict[str, Any]:
     for name, path in (("artifact_dir", artifact_dir), ("session_dir", session_dir)):
         try:
             path.mkdir(parents=True, exist_ok=True)
-            probe = path / ".scrctrl-write-test"
+            probe = path / f".scrctrl-write-test-{uuid.uuid4().hex}"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink(missing_ok=True)
             add(name, True, path=str(path))

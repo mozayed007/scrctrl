@@ -18,7 +18,7 @@ import zipfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from scrcpy_agent import AgentService, agent_doctor, default_agent_session_dir
+from scrcpy_agent import AgentService, agent_doctor, default_agent_session_dir, to_json
 from scrcpy_legacy_menu import LegacyMenu
 from scrcpy_manager import (
     AUDIO_CODECS,
@@ -402,9 +402,12 @@ def build_parser() -> argparse.ArgumentParser:
     pair_wireless = agent_subparsers.add_parser("pair-wireless", help="Pair with a wireless debugging endpoint")
     pair_wireless.add_argument("ipport")
     pair_wireless.add_argument("pairing_code")
+    pair_wireless.add_argument("--confirm", action="store_true", help="Confirm wireless pairing")
     add_json_flag(pair_wireless)
 
-    add_json_flag(agent_subparsers.add_parser("shutdown-adb", help="Disconnect ADB and stop the ADB server"))
+    shutdown_adb = agent_subparsers.add_parser("shutdown-adb", help="Disconnect ADB and stop the ADB server")
+    shutdown_adb.add_argument("--confirm", action="store_true", help="Confirm stopping the ADB server")
+    add_json_flag(shutdown_adb)
 
     build_command = agent_subparsers.add_parser("build-command", help="Build a scrcpy command without launching")
     build_command.add_argument("profile_name")
@@ -439,6 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch_app.add_argument("--mode", choices=["mirror", "virtual", "app_only"], default="mirror")
     launch_app.add_argument("--flex-display", action="store_true")
     launch_app.add_argument("--foreground", action="store_true", help="Wait for scrcpy instead of detaching")
+    launch_app.add_argument("--confirm", action="store_true", help="Confirm launching a risky package")
     add_json_flag(launch_app)
 
     start_mirror = agent_subparsers.add_parser("start-mirror", help="Start mirroring a profile or serial")
@@ -555,7 +559,7 @@ def _build_extra_from_args(args: argparse.Namespace) -> list[str]:
 
 
 def _print_agent_json(payload: dict[str, object]) -> int:
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    print(to_json(payload))
     return 0
 
 
@@ -618,9 +622,9 @@ def run_agent_command(
     if agent_command == "connect-wireless":
         return _print_agent_json(service.connect_wireless(args.ipport))
     if agent_command == "pair-wireless":
-        return _print_agent_json(service.pair_wireless(args.ipport, args.pairing_code))
+        return _print_agent_json(service.pair_wireless(args.ipport, args.pairing_code, confirm=args.confirm))
     if agent_command == "shutdown-adb":
-        return _print_agent_json(service.shutdown_adb())
+        return _print_agent_json(service.shutdown_adb(confirm=args.confirm))
     if agent_command == "build-command":
         return _print_agent_json(
             service.build_scrcpy_command(
@@ -658,6 +662,7 @@ def run_agent_command(
                 mode=args.mode,
                 flex_display=args.flex_display,
                 detach=not args.foreground,
+                confirm=args.confirm,
             )
         )
     if agent_command == "start-mirror":

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
-import traceback
+import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
@@ -67,15 +67,19 @@ TOOLS: dict[str, dict[str, Any]] = {
         "inputSchema": _schema({"ipport": {"type": "string"}}, ["ipport"]),
     },
     "pair_wireless": {
-        "description": "Pair with an Android 11+ wireless debugging endpoint.",
+        "description": "Pair with an Android 11+ wireless debugging endpoint. Pass confirm=true after user confirmation.",
         "inputSchema": _schema(
-            {"ipport": {"type": "string"}, "pairing_code": {"type": "string"}},
+            {
+                "ipport": {"type": "string"},
+                "pairing_code": {"type": "string"},
+                "confirm": {"type": "boolean"},
+            },
             ["ipport", "pairing_code"],
         ),
     },
     "shutdown_adb": {
-        "description": "Disconnect ADB devices and stop the ADB server.",
-        "inputSchema": _schema({}),
+        "description": "Disconnect ADB devices and stop the ADB server. Pass confirm=true after user confirmation.",
+        "inputSchema": _schema({"confirm": {"type": "boolean"}}),
     },
     "launch_profile": {
         "description": "Launch scrcpy for a saved profile. Defaults to detached mode.",
@@ -101,7 +105,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         ),
     },
     "launch_app": {
-        "description": "Launch an Android app by package, optionally through scrcpy.",
+        "description": "Launch an Android app by package, optionally through scrcpy. Pass confirm=true for risky packages.",
         "inputSchema": _schema(
             {
                 "serial": {"type": "string"},
@@ -109,6 +113,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "mode": {"type": "string", "enum": ["mirror", "virtual", "app_only"]},
                 "flex_display": {"type": "boolean"},
                 "detach": {"type": "boolean"},
+                "confirm": {"type": "boolean"},
             },
             ["serial", "package"],
         ),
@@ -253,12 +258,51 @@ PROMPTS: dict[str, str] = {
 class ScrcpyMcpServer:
     def __init__(self, service: AgentService | None = None) -> None:
         self.service = service or AgentService()
+        self._handlers: dict[str, Callable[..., dict[str, Any]]] = {
+            "list_devices": self.service.list_devices,
+            "list_profiles": self.service.list_profiles,
+            "get_profile": self.service.get_profile,
+            "get_quality_presets": self.service.get_quality_presets,
+            "build_scrcpy_command": self.service.build_scrcpy_command,
+            "discover_wireless": self.service.discover_wireless,
+            "connect_wireless": self.service.connect_wireless,
+            "pair_wireless": self.service.pair_wireless,
+            "shutdown_adb": self.service.shutdown_adb,
+            "launch_profile": self.service.launch_profile,
+            "quick_launch": self.service.quick_launch,
+            "launch_app": self.service.launch_app,
+            "start_mirror": self.service.start_mirror,
+            "android_session_start": self.service.android_session_start,
+            "android_screenshot": self.service.android_screenshot,
+            "android_dump_ui": self.service.android_dump_ui,
+            "android_tap": self.service.android_tap,
+            "android_swipe": self.service.android_swipe,
+            "android_type_text": self.service.android_type_text,
+            "android_keyevent": self.service.android_keyevent,
+            "android_start_app": self.service.android_start_app,
+            "android_wait": self.service.android_wait,
+            "approve_action": self.service.approve_action,
+            "get_scrcpy_version": self.service.get_scrcpy_version,
+            "list_scrcpy_features": self.service.list_scrcpy_features,
+            "list_scrcpy_options": self.service.list_scrcpy_options,
+            "list_scrcpy_shortcuts": self.service.list_scrcpy_shortcuts,
+            "recommend_scrcpy_recipe": self.service.recommend_scrcpy_recipe,
+            "validate_scrcpy_args": self.service.validate_scrcpy_args,
+            "list_apps": self.service.list_apps,
+            "list_cameras": self.service.list_cameras,
+            "list_camera_sizes": self.service.list_camera_sizes,
+            "list_displays": self.service.list_displays,
+            "list_encoders": self.service.list_encoders,
+        }
 
-    def handle(self, message: dict[str, Any]) -> dict[str, Any] | None:
+    def handle(self, message: Any) -> dict[str, Any] | None:
+        if not isinstance(message, dict):
+            return self._error(None, -32600, "Invalid Request: expected JSON object")
         method = message.get("method")
+        has_id = "id" in message
         message_id = message.get("id")
         try:
-            if method == "notifications/initialized":
+            if not has_id:
                 return None
             if method == "initialize":
                 return self._result(
@@ -300,46 +344,10 @@ class ScrcpyMcpServer:
                 return self._prompt_get(message_id, name)
             return self._error(message_id, -32601, f"Unknown method: {method}")
         except Exception as exc:
-            return self._error(message_id, -32000, str(exc), {"traceback": traceback.format_exc()})
+            return self._error(message_id, -32000, str(exc))
 
     def _tool_call(self, message_id: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        handlers: dict[str, Callable[..., dict[str, Any]]] = {
-            "list_devices": self.service.list_devices,
-            "list_profiles": self.service.list_profiles,
-            "get_profile": self.service.get_profile,
-            "get_quality_presets": self.service.get_quality_presets,
-            "build_scrcpy_command": self.service.build_scrcpy_command,
-            "discover_wireless": self.service.discover_wireless,
-            "connect_wireless": self.service.connect_wireless,
-            "pair_wireless": self.service.pair_wireless,
-            "shutdown_adb": self.service.shutdown_adb,
-            "launch_profile": self.service.launch_profile,
-            "quick_launch": self.service.quick_launch,
-            "launch_app": self.service.launch_app,
-            "start_mirror": self.service.start_mirror,
-            "android_session_start": self.service.android_session_start,
-            "android_screenshot": self.service.android_screenshot,
-            "android_dump_ui": self.service.android_dump_ui,
-            "android_tap": self.service.android_tap,
-            "android_swipe": self.service.android_swipe,
-            "android_type_text": self.service.android_type_text,
-            "android_keyevent": self.service.android_keyevent,
-            "android_start_app": self.service.android_start_app,
-            "android_wait": self.service.android_wait,
-            "approve_action": self.service.approve_action,
-            "get_scrcpy_version": self.service.get_scrcpy_version,
-            "list_scrcpy_features": self.service.list_scrcpy_features,
-            "list_scrcpy_options": self.service.list_scrcpy_options,
-            "list_scrcpy_shortcuts": self.service.list_scrcpy_shortcuts,
-            "recommend_scrcpy_recipe": self.service.recommend_scrcpy_recipe,
-            "validate_scrcpy_args": self.service.validate_scrcpy_args,
-            "list_apps": self.service.list_apps,
-            "list_cameras": self.service.list_cameras,
-            "list_camera_sizes": self.service.list_camera_sizes,
-            "list_displays": self.service.list_displays,
-            "list_encoders": self.service.list_encoders,
-        }
-        handler = handlers.get(name)
+        handler = self._handlers.get(name)
         if not handler:
             return self._error(message_id, -32602, f"Unknown tool: {name}")
         try:
@@ -358,7 +366,10 @@ class ScrcpyMcpServer:
         elif uri == "scrctrl://profiles":
             data = self.service.list_profiles()
         elif uri.startswith("scrctrl://profiles/"):
-            data = self.service.get_profile(uri.removeprefix("scrctrl://profiles/"))
+            profile_name = urllib.parse.unquote(uri.removeprefix("scrctrl://profiles/")).strip()
+            if not profile_name:
+                return self._error(message_id, -32602, f"Missing profile name in resource URI: {uri}")
+            data = self.service.get_profile(profile_name)
         elif uri == "scrctrl://quality-presets":
             data = self.service.get_quality_presets()
         elif uri == "scrctrl://last-used":
